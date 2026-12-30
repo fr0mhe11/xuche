@@ -1,0 +1,15 @@
+[package]
+name = "frontend-xim"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "my-ime-xim"
+path = "src/main.rs"
+
+[dependencies]
+client-sdk.workspace = true
+libc = "0.2"
+protocol.workspace = true
+x11rb = { version = "0.14", default-features = false }
+xim = { version = "0.6", default-features = false, features = ["x11rb-server"] }
