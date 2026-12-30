@@ -3,7 +3,7 @@
 mod handler;
 mod keymap;
 mod log;
-mod sync_queue;
+mod session;
 
 use std::env;
 use std::io;
@@ -21,7 +21,7 @@ use xim::XimConnections;
 use crate::handler::XimHandler;
 use crate::keymap::X11Keymap;
 use crate::log::{log_error, log_info, log_warn};
-use crate::sync_queue::parse_sync_reply;
+use crate::session::parse_sync_reply;
 
 const DEFAULT_XIM_NAME: &str = "my-ime";
 const ENV_XIM_NAME: &str = "MY_IME_XIM_NAME";
@@ -155,12 +155,8 @@ fn main() -> ExitCode {
                         if let Err(err) =
                             handler.handle_sync_reply(&mut server, com_win, im_id, ic_id)
                         {
-                            log_warn!("failed to flush queued ForwardEvent on SyncReply: {err}");
+                            log_warn!("failed to drive XIM session on SyncReply: {err}");
                         }
-                    }
-
-                    if let Err(err) = handler.flush_pending_sync_requests(&mut server) {
-                        log_warn!("failed to send XIM_SYNC barrier: {err}");
                     }
                 }
                 Ok(None) => break,
@@ -175,8 +171,8 @@ fn main() -> ExitCode {
             break;
         }
 
-        if let Err(err) = handler.flush_expired_sync_queues(&mut server) {
-            log_warn!("failed to fail-open flush expired XIM_SYNC queue: {err}");
+        if let Err(err) = handler.flush_expired_sync_sessions(&mut server) {
+            log_warn!("failed to fail-open resume expired XIM sync session: {err}");
         }
 
         if let Err(err) = server.conn().flush() {
