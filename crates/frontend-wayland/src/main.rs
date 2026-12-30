@@ -2,19 +2,26 @@
 //! `zwp_input_method_v2` (wlroots/Hyprland/Sway) and `zwp_input_method_v1` (KDE KWin).
 
 mod log;
+mod repeat;
 mod v1;
 mod v2;
 mod xkb;
 
 use std::env;
+use std::io::ErrorKind;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use client_sdk::InputClient;
 use protocol::ProtocolKind;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{
+    event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+};
 use wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v1::{
     self, ZwpInputMethodContextV1,
 };
@@ -32,6 +39,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboar
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
 use crate::log::{log_error, log_info, log_warn};
+use crate::repeat::{should_repeat_response, RepeatController, RepeatTick};
 use crate::v1::V1State;
 use crate::v2::V2State;
 use crate::xkb::XkbHandler;
@@ -85,6 +93,7 @@ pub(crate) struct AppState {
     globals: DiscoveredGlobals,
     backend: ActiveBackend,
     xkb: XkbHandler,
+    repeat: RepeatController,
     client: InputClient,
     should_exit: bool,
 }
@@ -95,6 +104,7 @@ impl AppState {
             globals: DiscoveredGlobals::default(),
             backend: ActiveBackend::None,
             xkb: XkbHandler::new(),
+            repeat: RepeatController::new(),
             client: InputClient::new(ProtocolKind::Wayland),
             should_exit: false,
         }
@@ -162,22 +172,32 @@ impl AppState {
         }
     }
 
+    fn is_active(&self) -> bool {
+        match self.backend {
+            ActiveBackend::V1(ref v1) => v1.is_active(),
+            ActiveBackend::V2(ref v2) => v2.is_active(),
+            ActiveBackend::None => false,
+        }
+    }
+
     fn handle_key_event(&mut self, time: u32, wayland_keycode: u32, key_state: WEnum<KeyState>) {
         let raw_state = u32::from(key_state);
         // KeyState::Pressed = 1, KeyState::Repeated = 2 (in newer wl_keyboard versions).
         let pressed = matches!(key_state, WEnum::Value(KeyState::Pressed)) || raw_state == 2;
-        let is_active = match self.backend {
-            ActiveBackend::V1(ref v1) => v1.is_active(),
-            ActiveBackend::V2(ref v2) => v2.is_active(),
-            ActiveBackend::None => false,
-        };
 
-        if !is_active {
+        if !pressed {
+            self.repeat.on_release(wayland_keycode);
+        }
+
+        if !self.is_active() {
             self.forward_bypass_key(time, wayland_keycode, raw_state);
             return;
         }
 
         let Some(translated) = self.xkb.translate_key(wayland_keycode, pressed) else {
+            if pressed {
+                self.repeat.cancel();
+            }
             self.forward_bypass_key(time, wayland_keycode, raw_state);
             return;
         };
@@ -203,6 +223,52 @@ impl AppState {
                 }
             }
             ActiveBackend::None => {}
+        }
+
+        if pressed {
+            if should_repeat_response(&resp) && self.xkb.key_repeats(wayland_keycode) {
+                self.repeat
+                    .on_handled_press(wayland_keycode, time, Instant::now());
+            } else {
+                self.repeat.cancel();
+            }
+        }
+    }
+
+    /// Processes a client-side repeat timer tick for a held key.
+    fn handle_repeat_tick(&mut self, tick: RepeatTick) {
+        if !self.is_active() {
+            self.repeat.cancel();
+            return;
+        }
+
+        let Some(translated) = self.xkb.translate_key(tick.keycode, true) else {
+            self.repeat.cancel();
+            return;
+        };
+
+        let resp = self.client.key_event(
+            translated.keycode,
+            translated.keysym,
+            translated.modifiers,
+            true,
+        );
+
+        match self.backend {
+            ActiveBackend::V1(ref mut v1) => v1.apply_response(&resp),
+            ActiveBackend::V2(ref mut v2) => v2.apply_response(&resp),
+            ActiveBackend::None => {}
+        }
+
+        if !resp.handled {
+            // Engine stopped consuming repeats (e.g. BackSpace emptied preedit):
+            // forward synthetic Release+Press using original Wayland keycode (no +8)
+            // so the app deletes one character per tick instead of stalling.
+            if tick.was_bypassed {
+                self.forward_bypass_key(tick.time, tick.keycode, KeyState::Released as u32);
+            }
+            self.forward_bypass_key(tick.time, tick.keycode, KeyState::Pressed as u32);
+            self.repeat.mark_bypassed();
         }
     }
 
@@ -333,9 +399,11 @@ impl Dispatch<ZwpInputMethodV1, ()> for AppState {
         if let ActiveBackend::V1(ref mut v1) = state.backend {
             match event {
                 zwp_input_method_v1::Event::Activate { id } => {
+                    state.repeat.cancel();
                     v1.on_activate(id, qh, &mut state.client);
                 }
                 zwp_input_method_v1::Event::Deactivate { context } => {
+                    state.repeat.cancel();
                     v1.on_deactivate(context, &mut state.client);
                 }
                 _ => {}
@@ -359,6 +427,7 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for AppState {
                     v1.on_commit_state(serial);
                 }
                 zwp_input_method_context_v1::Event::Reset => {
+                    state.repeat.cancel();
                     v1.on_reset(&mut state.client);
                 }
                 _ => {}
@@ -408,6 +477,9 @@ impl Dispatch<WlKeyboard, ()> for AppState {
                     v1.forward_modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
             }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat.set_info(rate, delay);
+            }
             _ => {}
         }
     }
@@ -428,7 +500,11 @@ impl Dispatch<ZwpInputMethodV2, ()> for AppState {
             match event {
                 zwp_input_method_v2::Event::Activate => v2.on_activate(),
                 zwp_input_method_v2::Event::Deactivate => v2.on_deactivate(),
-                zwp_input_method_v2::Event::Done => v2.on_done(&mut state.client),
+                zwp_input_method_v2::Event::Done => {
+                    if v2.on_done(&mut state.client) {
+                        state.repeat.cancel();
+                    }
+                }
                 zwp_input_method_v2::Event::Unavailable => {
                     log_error!(
                         "v2: input method unavailable (another IME is already bound to this seat)"
@@ -478,9 +554,92 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for AppState {
                     v2.forward_modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
             }
+            zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
+                state.repeat.set_info(rate, delay);
+            }
             _ => {}
         }
     }
+}
+
+fn duration_to_timespec(d: Duration) -> Timespec {
+    Timespec {
+        tv_sec: d.as_secs() as i64,
+        tv_nsec: i64::from(d.subsec_nanos()),
+    }
+}
+
+/// Runs the synchronous Wayland dispatch + client-side key-repeat poll loop.
+///
+/// Uses an infinite `poll` timeout when no repeatable key is held (0% idle CPU)
+/// and wakes up at the exact repeat deadline while a handled key is held.
+fn run_event_loop(
+    conn: &Connection,
+    event_queue: &mut EventQueue<AppState>,
+    state: &mut AppState,
+) -> Result<(), String> {
+    while !state.should_exit {
+        event_queue
+            .dispatch_pending(state)
+            .map_err(|err| format!("Wayland dispatch error: {err}"))?;
+
+        if state.should_exit {
+            break;
+        }
+
+        if let Some(tick) = state.repeat.poll_due(Instant::now()) {
+            state.handle_repeat_tick(tick);
+        }
+
+        if let Err(err) = conn.flush() {
+            if !matches!(&err, WaylandError::Io(io_err) if io_err.kind() == ErrorKind::WouldBlock) {
+                return Err(format!("Wayland flush error: {err}"));
+            }
+        }
+
+        let Some(read_guard) = conn.prepare_read() else {
+            // Pending events already queued; dispatch them on the next iteration.
+            continue;
+        };
+
+        let timeout = state
+            .repeat
+            .time_until_next(Instant::now())
+            .map(duration_to_timespec);
+
+        let conn_fd = read_guard.connection_fd();
+        let mut poll_fds = [PollFd::new(&conn_fd, PollFlags::IN)];
+        let poll_res = poll(&mut poll_fds, timeout.as_ref());
+        let revents = poll_fds[0].revents();
+        match poll_res {
+            Ok(0) => {
+                // Timeout reached: drop read guard and fire repeat tick at top of loop.
+                drop(read_guard);
+            }
+            Ok(_) => {
+                if revents.intersects(PollFlags::ERR | PollFlags::HUP)
+                    && !revents.contains(PollFlags::IN)
+                {
+                    drop(read_guard);
+                    return Err("Wayland display connection closed".to_string());
+                }
+                match read_guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(io_err)) if io_err.kind() == ErrorKind::WouldBlock => {}
+                    Err(err) => return Err(format!("Wayland read error: {err}")),
+                }
+            }
+            Err(rustix::io::Errno::INTR) => {
+                drop(read_guard);
+            }
+            Err(err) => {
+                drop(read_guard);
+                return Err(format!("Wayland poll error: {err}"));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -522,11 +681,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    while !state.should_exit {
-        if let Err(err) = event_queue.blocking_dispatch(&mut state) {
-            log_error!("Wayland dispatch error: {err}");
-            return ExitCode::FAILURE;
-        }
+    if let Err(err) = run_event_loop(&conn, &mut event_queue, &mut state) {
+        log_error!("{err}");
+        return ExitCode::FAILURE;
     }
 
     log_info!("my-ime-wayland exiting cleanly");

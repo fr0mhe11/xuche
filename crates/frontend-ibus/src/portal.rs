@@ -6,7 +6,7 @@ use std::sync::Arc;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{interface, ObjectServer};
 
-use crate::context::InputContext;
+use crate::context::{InputContext, InputContextService, SharedContextState};
 use crate::log::log_info;
 
 const CONTEXT_PATH_PREFIX: &str = "/org/freedesktop/IBus/InputContext_";
@@ -21,11 +21,17 @@ async fn create_input_context_impl(
     let path = OwnedObjectPath::try_from(path_str)
         .map_err(|err| zbus::fdo::Error::Failed(format!("invalid object path: {err}")))?;
 
-    let ctx = InputContext::new(path.clone());
+    let state = SharedContextState::new(path.clone());
     object_server
-        .at(&path, ctx)
+        .at(&path, InputContext::new(state.clone()))
         .await
         .map_err(|err| zbus::fdo::Error::Failed(format!("failed to register context: {err}")))?;
+    object_server
+        .at(&path, InputContextService::new(state))
+        .await
+        .map_err(|err| {
+            zbus::fdo::Error::Failed(format!("failed to register IBus.Service on context: {err}"))
+        })?;
 
     log_info!("created InputContext {} for client '{}'", path, client_name);
     Ok(path)

@@ -10,8 +10,12 @@ pub const IBUS_SHIFT_MASK: u32 = 1 << 0;
 pub const IBUS_LOCK_MASK: u32 = 1 << 1;
 pub const IBUS_CONTROL_MASK: u32 = 1 << 2;
 pub const IBUS_MOD1_MASK: u32 = 1 << 3; // Alt
+pub const IBUS_MOD4_MASK: u32 = 1 << 6; // Super on X11/GDK
 pub const IBUS_SUPER_MASK: u32 = 1 << 26;
 pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
+
+// IBusPreeditFocusMode: commit preedit on focus-out (used by UpdatePreeditTextWithMode).
+pub const IBUS_PREEDIT_COMMIT: u32 = 1;
 
 // IBusAttribute type/value constants for preedit underline styling.
 pub const IBUS_ATTR_TYPE_UNDERLINE: u32 = 1;
@@ -34,7 +38,7 @@ pub const fn parse_ibus_state(state: u32) -> (Modifiers, bool) {
     if state & IBUS_MOD1_MASK != 0 {
         mods = mods.union(Modifiers::ALT);
     }
-    if state & IBUS_SUPER_MASK != 0 {
+    if state & (IBUS_SUPER_MASK | IBUS_MOD4_MASK) != 0 {
         mods = mods.union(Modifiers::SUPER);
     }
     let pressed = (state & IBUS_RELEASE_MASK) == 0;

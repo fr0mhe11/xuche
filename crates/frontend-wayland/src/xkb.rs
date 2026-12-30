@@ -129,6 +129,18 @@ impl XkbHandler {
         mods
     }
 
+    /// Returns whether the XKB keymap marks this key as repeatable.
+    ///
+    /// Modifiers, locks, and non-repeating keys (e.g. `Hangul` / `Alt_R` on
+    /// Korean layouts) return `false` so they never start a repeat timer.
+    pub fn key_repeats(&self, wayland_keycode: u32) -> bool {
+        let Some(ref state) = self.state else {
+            return true;
+        };
+        let xkb_keycode = xkb::Keycode::new(wayland_to_xkb_keycode(wayland_keycode));
+        state.get_keymap().key_repeats(xkb_keycode)
+    }
+
     /// Translates a Wayland key event into `(original_keycode, keysym, Modifiers, pressed)`.
     pub fn translate_key(&self, wayland_keycode: u32, pressed: bool) -> Option<TranslatedKey> {
         let state = self.state.as_ref()?;
@@ -210,7 +222,7 @@ xkb_keymap {
         key <RALT> { [ Alt_R ] };
         key <LWIN> { [ Super_L ] };
         key <CAPS> { [ Caps_Lock ] };
-        key <HNGL> { [ Hangul ] };
+        key <HNGL> { repeat = No, [ Hangul ] };
 
         modifier_map Shift   { <LFSH> };
         modifier_map Lock    { <CAPS> };
@@ -331,5 +343,13 @@ xkb_keymap {
             handler.translate_key(19, true).map(|k| k.keysym),
             Some(b'r' as u32)
         );
+    }
+
+    #[test]
+    fn key_repeats_distinguishes_typing_keys_from_non_repeating_keys() {
+        let handler = test_handler();
+        assert!(handler.key_repeats(19)); // KEY_R
+        assert!(handler.key_repeats(14)); // KEY_BACKSPACE
+        assert!(!handler.key_repeats(122)); // KEY_HANGEUL (repeat = No)
     }
 }

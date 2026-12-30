@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 client-sdk.workspace = true
 protocol.workspace = true
+rustix = { version = "1", features = ["event"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }

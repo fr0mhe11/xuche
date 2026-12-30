@@ -92,7 +92,8 @@ impl V2State {
     }
 
     /// Applies pending `activate`/`deactivate` transitions and increments the `done` serial.
-    pub fn on_done(&mut self, client: &mut InputClient) {
+    /// Returns `true` if the active context was deactivated (so key repeat must be cancelled).
+    pub fn on_done(&mut self, client: &mut InputClient) -> bool {
         self.serial = self.serial.wrapping_add(1);
         let (should_deactivate, should_activate) = self.pending.take(self.active);
 
@@ -109,6 +110,8 @@ impl V2State {
             self.active = true;
             log_info!("v2: done -> activate (serial={})", self.serial);
         }
+
+        should_deactivate
     }
 
     /// Duplicates the compositor keymap fd so both `zwp_virtual_keyboard_v1`

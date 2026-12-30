@@ -1,38 +1,79 @@
-//! Dynamic `/org/freedesktop/IBus/InputContext_<N>` D-Bus interface backed by `client-sdk::InputClient`.
+//! Dynamic `/org/freedesktop/IBus/InputContext_<N>` D-Bus interfaces backed by `client-sdk::InputClient`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use client_sdk::InputClient;
 use protocol::{KeyResponse, ProtocolKind};
+use tokio::sync::Mutex as AsyncMutex;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, ObjectServer};
 
-use crate::ibus_types::{build_ibus_text, parse_ibus_state, plan_signals, ContextSignal};
+use crate::ibus_types::{
+    build_ibus_text, parse_ibus_state, plan_signals, ContextSignal, IBUS_PREEDIT_COMMIT,
+};
 use crate::log::{log_info, log_warn};
 
-/// Thin-client IBus InputContext delegating all Hangul state to `my-ime-daemon`.
-pub struct InputContext {
+/// Shared per-context state owned by both `org.freedesktop.IBus.InputContext`
+/// and `org.freedesktop.IBus.Service` on the same object path.
+#[derive(Clone)]
+pub struct SharedContextState {
     path: OwnedObjectPath,
-    /// `Option<InputClient>` allows `Destroy()` to drop the client (and send
-    /// `DestroyContext` to the daemon) immediately even before `ObjectServer`
-    /// drops the interface object.
-    client: Arc<Mutex<Option<InputClient>>>,
+    /// Async mutex guarantees strict FIFO ordering when GTK3/Qt sends
+    /// overlapping async `ProcessKeyEvent` calls.
+    client: Arc<AsyncMutex<Option<InputClient>>>,
+    /// Set by GTK3 `im-ibus.so` via D-Bus property `ClientCommitPreedit`.
+    /// When true, GTK3 listens to `UpdatePreeditTextWithMode` instead of `UpdatePreeditText`.
+    client_commit_preedit: Arc<AtomicBool>,
+    effective_post_process: Arc<AtomicBool>,
 }
 
-impl InputContext {
+impl SharedContextState {
     pub fn new(path: OwnedObjectPath) -> Self {
         let client = InputClient::new(ProtocolKind::Ibus);
         Self {
             path,
-            client: Arc::new(Mutex::new(Some(client))),
+            client: Arc::new(AsyncMutex::new(Some(client))),
+            client_commit_preedit: Arc::new(AtomicBool::new(false)),
+            effective_post_process: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    async fn destroy_context(&self, object_server: &ObjectServer) {
+        let removed_client = {
+            let mut guard = self.client.lock().await;
+            guard.take()
+        };
+        if let Some(client) = removed_client {
+            let _ = tokio::task::spawn_blocking(move || drop(client)).await;
+        }
+
+        let _ = object_server.remove::<InputContext, _>(&self.path).await;
+        let _ = object_server
+            .remove::<InputContextService, _>(&self.path)
+            .await;
+        log_info!("destroyed InputContext {}", self.path);
+    }
+}
+
+/// `org.freedesktop.IBus.InputContext` interface.
+pub struct InputContext {
+    state: SharedContextState,
+}
+
+impl InputContext {
+    pub fn new(state: SharedContextState) -> Self {
+        Self { state }
+    }
+
     async fn emit_response_signals(
+        &self,
         emitter: &SignalEmitter<'_>,
         resp: &KeyResponse,
     ) -> zbus::fdo::Result<()> {
+        let use_with_mode = self.state.client_commit_preedit.load(Ordering::Relaxed);
+
         for sig in plan_signals(resp) {
             match sig {
                 ContextSignal::Commit(text) => {
@@ -51,7 +92,18 @@ impl InputContext {
                             "failed to encode UpdatePreeditText: {err}"
                         ))
                     })?;
-                    Self::update_preedit_text(emitter, val, cursor_pos, visible).await?;
+                    if use_with_mode {
+                        Self::update_preedit_text_with_mode(
+                            emitter,
+                            val,
+                            cursor_pos,
+                            visible,
+                            IBUS_PREEDIT_COMMIT,
+                        )
+                        .await?;
+                    } else {
+                        Self::update_preedit_text(emitter, val, cursor_pos, visible).await?;
+                    }
                 }
                 ContextSignal::HidePreedit => {
                     Self::hide_preedit_text(emitter).await?;
@@ -73,35 +125,48 @@ impl InputContext {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<bool> {
         let (modifiers, pressed) = parse_ibus_state(state);
-        let client_arc = Arc::clone(&self.client);
 
-        // Run synchronous UnixStream IPC off the async worker threads.
-        let resp = tokio::task::spawn_blocking(move || match client_arc.lock() {
-            Ok(mut guard) => match guard.as_mut() {
-                Some(client) => client.key_event(keycode, keyval, modifiers, pressed),
-                None => KeyResponse::bypass(),
-            },
-            Err(_) => KeyResponse::bypass(),
-        })
-        .await
-        .unwrap_or_else(|_| KeyResponse::bypass());
+        // Hold the async lock across the IPC roundtrip + signal emission so
+        // concurrent async key events from GTK3 never reorder signals.
+        let mut guard = self.state.client.lock().await;
+        let resp = match guard.take() {
+            Some(mut client) => {
+                let (client, resp) = tokio::task::spawn_blocking(move || {
+                    let resp = client.key_event(keycode, keyval, modifiers, pressed);
+                    (client, resp)
+                })
+                .await
+                .map_or_else(
+                    |err| {
+                        log_warn!("ProcessKeyEvent task error: {err}");
+                        (None, KeyResponse::bypass())
+                    },
+                    |(c, r)| (Some(c), r),
+                );
+                *guard = client;
+                resp
+            }
+            None => KeyResponse::bypass(),
+        };
 
         // Signals MUST be emitted in order BEFORE ProcessKeyEvent returns `bool`.
-        Self::emit_response_signals(&emitter, &resp).await?;
+        self.emit_response_signals(&emitter, &resp).await?;
         Ok(resp.handled)
     }
 
     #[zbus(name = "FocusIn")]
     async fn focus_in(&self) {
-        let client_arc = Arc::clone(&self.client);
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut guard) = client_arc.lock() {
-                if let Some(client) = guard.as_mut() {
-                    client.focus_in();
-                }
+        let mut guard = self.state.client.lock().await;
+        if let Some(mut client) = guard.take() {
+            if let Ok(c) = tokio::task::spawn_blocking(move || {
+                client.focus_in();
+                client
+            })
+            .await
+            {
+                *guard = Some(c);
             }
-        })
-        .await;
+        }
     }
 
     #[zbus(name = "FocusOut")]
@@ -109,18 +174,22 @@ impl InputContext {
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        let client_arc = Arc::clone(&self.client);
-        let resp = tokio::task::spawn_blocking(move || match client_arc.lock() {
-            Ok(mut guard) => match guard.as_mut() {
-                Some(client) => client.focus_out(),
-                None => KeyResponse::bypass(),
-            },
-            Err(_) => KeyResponse::bypass(),
-        })
-        .await
-        .unwrap_or_else(|_| KeyResponse::bypass());
+        let mut guard = self.state.client.lock().await;
+        let resp = match guard.take() {
+            Some(mut client) => {
+                let (client, resp) = tokio::task::spawn_blocking(move || {
+                    let resp = client.focus_out();
+                    (client, resp)
+                })
+                .await
+                .map_or_else(|_| (None, KeyResponse::bypass()), |(c, r)| (Some(c), r));
+                *guard = client;
+                resp
+            }
+            None => KeyResponse::bypass(),
+        };
 
-        Self::emit_response_signals(&emitter, &resp).await?;
+        self.emit_response_signals(&emitter, &resp).await?;
         Ok(())
     }
 
@@ -129,40 +198,28 @@ impl InputContext {
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        let client_arc = Arc::clone(&self.client);
-        let resp = tokio::task::spawn_blocking(move || match client_arc.lock() {
-            Ok(mut guard) => match guard.as_mut() {
-                Some(client) => client.reset(),
-                None => KeyResponse::bypass(),
-            },
-            Err(_) => KeyResponse::bypass(),
-        })
-        .await
-        .unwrap_or_else(|_| KeyResponse::bypass());
+        let mut guard = self.state.client.lock().await;
+        let resp = match guard.take() {
+            Some(mut client) => {
+                let (client, resp) = tokio::task::spawn_blocking(move || {
+                    let resp = client.reset();
+                    (client, resp)
+                })
+                .await
+                .map_or_else(|_| (None, KeyResponse::bypass()), |(c, r)| (Some(c), r));
+                *guard = client;
+                resp
+            }
+            None => KeyResponse::bypass(),
+        };
 
-        Self::emit_response_signals(&emitter, &resp).await?;
+        self.emit_response_signals(&emitter, &resp).await?;
         Ok(())
     }
 
     #[zbus(name = "Destroy")]
     async fn destroy(&self, #[zbus(object_server)] object_server: &ObjectServer) {
-        let client_arc = Arc::clone(&self.client);
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut guard) = client_arc.lock() {
-                // Dropping InputClient sends DestroyContext to daemon.
-                let _ = guard.take();
-            }
-        })
-        .await;
-
-        if let Err(err) = object_server.remove::<Self, _>(&self.path).await {
-            log_warn!(
-                "failed to remove destroyed InputContext {} from ObjectServer: {err}",
-                self.path
-            );
-        } else {
-            log_info!("destroyed InputContext {}", self.path);
-        }
+        self.state.destroy_context(object_server).await;
     }
 
     #[zbus(name = "SetCapabilities")]
@@ -170,15 +227,17 @@ impl InputContext {
 
     #[zbus(name = "SetCursorLocation")]
     async fn set_cursor_location(&self, x: i32, y: i32, w: i32, h: i32) {
-        let client_arc = Arc::clone(&self.client);
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut guard) = client_arc.lock() {
-                if let Some(client) = guard.as_mut() {
-                    client.set_cursor_rect(x, y, w, h);
-                }
+        let mut guard = self.state.client.lock().await;
+        if let Some(mut client) = guard.take() {
+            if let Ok(c) = tokio::task::spawn_blocking(move || {
+                client.set_cursor_rect(x, y, w, h);
+                client
+            })
+            .await
+            {
+                *guard = Some(c);
             }
-        })
-        .await;
+        }
     }
 
     #[zbus(name = "SetCursorLocationRelative")]
@@ -186,12 +245,58 @@ impl InputContext {
         self.set_cursor_location(x, y, w, h).await;
     }
 
-    // GTK4/GNOME compatibility no-op stubs to avoid D-Bus UnknownMethod errors.
+    #[zbus(name = "SetSurroundingText")]
+    async fn set_surrounding_text(
+        &self,
+        _text: Value<'_>,
+        _cursor_pos: u32,
+        _anchor_pos: u32,
+    ) {
+    }
+
+    // Method stubs for toolkits that call these directly instead of via D-Bus Properties.
     #[zbus(name = "SetContentType")]
-    async fn set_content_type(&self, _purpose: u32, _hints: u32) {}
+    async fn set_content_type_method(&self, _purpose: u32, _hints: u32) {}
 
     #[zbus(name = "SetClientCommitPreedit")]
-    async fn set_client_commit_preedit(&self, _client_commit: bool) {}
+    async fn set_client_commit_preedit_method(&self, client_commit: bool) {
+        self.state
+            .client_commit_preedit
+            .store(client_commit, Ordering::Relaxed);
+    }
+
+    // Standard libibus D-Bus Properties (used by GTK3 im-ibus.so & GTK4/libibus 1.5.29+).
+    #[zbus(property, name = "ClientCommitPreedit")]
+    async fn set_client_commit_preedit(&self, value: (bool,)) {
+        self.state
+            .client_commit_preedit
+            .store(value.0, Ordering::Relaxed);
+    }
+
+    #[zbus(property, name = "ContentType")]
+    async fn set_content_type(&self, _value: (u32, u32)) {}
+
+    #[zbus(
+        property(emits_changed_signal = "false"),
+        name = "EffectivePostProcessKeyEvent"
+    )]
+    async fn effective_post_process_key_event(&self) -> (bool,) {
+        (self.state.effective_post_process.load(Ordering::Relaxed),)
+    }
+
+    #[zbus(property, name = "EffectivePostProcessKeyEvent")]
+    async fn set_effective_post_process_key_event(&self, value: (bool,)) {
+        self.state
+            .effective_post_process
+            .store(value.0, Ordering::Relaxed);
+    }
+
+    /// Returns empty `(a(yv))` because signals are already emitted synchronously
+    /// before `ProcessKeyEvent` returns.
+    #[zbus(property(emits_changed_signal = "false"), name = "PostProcessKeyEvent")]
+    async fn post_process_key_event(&self) -> (Vec<(u8, OwnedValue)>,) {
+        (Vec::new(),)
+    }
 
     #[zbus(signal, name = "CommitText")]
     async fn commit_text(emitter: &SignalEmitter<'_>, text: Value<'_>) -> zbus::Result<()>;
@@ -204,6 +309,35 @@ impl InputContext {
         visible: bool,
     ) -> zbus::Result<()>;
 
+    #[zbus(signal, name = "UpdatePreeditTextWithMode")]
+    async fn update_preedit_text_with_mode(
+        emitter: &SignalEmitter<'_>,
+        text: Value<'_>,
+        cursor_pos: u32,
+        visible: bool,
+        mode: u32,
+    ) -> zbus::Result<()>;
+
     #[zbus(signal, name = "HidePreeditText")]
     async fn hide_preedit_text(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+/// `org.freedesktop.IBus.Service` interface registered on the same InputContext path
+/// because `libibus` calls `org.freedesktop.IBus.Service.Destroy`.
+pub struct InputContextService {
+    state: SharedContextState,
+}
+
+impl InputContextService {
+    pub fn new(state: SharedContextState) -> Self {
+        Self { state }
+    }
+}
+
+#[interface(name = "org.freedesktop.IBus.Service")]
+impl InputContextService {
+    #[zbus(name = "Destroy")]
+    async fn destroy(&self, #[zbus(object_server)] object_server: &ObjectServer) {
+        self.state.destroy_context(object_server).await;
+    }
 }
