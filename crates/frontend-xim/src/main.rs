@@ -3,6 +3,7 @@
 mod handler;
 mod keymap;
 mod log;
+mod sync_queue;
 
 use std::env;
 use std::io;
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use xim::x11rb::{HasConnection, X11rbServer};
@@ -19,6 +21,7 @@ use xim::XimConnections;
 use crate::handler::XimHandler;
 use crate::keymap::X11Keymap;
 use crate::log::{log_error, log_info, log_warn};
+use crate::sync_queue::parse_sync_reply;
 
 const DEFAULT_XIM_NAME: &str = "my-ime";
 const ENV_XIM_NAME: &str = "MY_IME_XIM_NAME";
@@ -86,6 +89,21 @@ fn main() -> ExitCode {
         }
     };
 
+    let xim_protocol_atom = match conn
+        .intern_atom(false, b"_XIM_PROTOCOL")
+        .map(|cookie| cookie.reply())
+    {
+        Ok(Ok(reply)) => reply.atom,
+        Ok(Err(err)) => {
+            log_error!("failed to intern _XIM_PROTOCOL atom: {err}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            log_error!("failed to request _XIM_PROTOCOL atom: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let im_name = resolve_xim_name();
     let mut server = match X11rbServer::init(conn, screen_num, &im_name, xim::ALL_LOCALES) {
         Ok(srv) => srv,
@@ -108,6 +126,19 @@ fn main() -> ExitCode {
             }
             match server.conn().poll_for_event() {
                 Ok(Some(event)) => {
+                    let mut sync_reply = None;
+                    if let Event::ClientMessage(msg) = &event {
+                        if msg.type_ == xim_protocol_atom {
+                            handler.set_current_com_win(msg.window);
+                            if msg.format == 8 {
+                                if let Some((im_id, ic_id)) = parse_sync_reply(&msg.data.as_data8())
+                                {
+                                    sync_reply = Some((msg.window, im_id, ic_id));
+                                }
+                            }
+                        }
+                    }
+
                     match server.filter_event(&event, &mut connections, &mut handler) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -118,6 +149,18 @@ fn main() -> ExitCode {
                         Err(err) => {
                             log_warn!("XIM event processing error: {err}");
                         }
+                    }
+
+                    if let Some((com_win, im_id, ic_id)) = sync_reply {
+                        if let Err(err) =
+                            handler.handle_sync_reply(&mut server, com_win, im_id, ic_id)
+                        {
+                            log_warn!("failed to flush queued ForwardEvent on SyncReply: {err}");
+                        }
+                    }
+
+                    if let Err(err) = handler.flush_pending_sync_requests(&mut server) {
+                        log_warn!("failed to send XIM_SYNC barrier: {err}");
                     }
                 }
                 Ok(None) => break,
@@ -132,18 +175,23 @@ fn main() -> ExitCode {
             break;
         }
 
+        if let Err(err) = handler.flush_expired_sync_queues(&mut server) {
+            log_warn!("failed to fail-open flush expired XIM_SYNC queue: {err}");
+        }
+
         if let Err(err) = server.conn().flush() {
             log_info!("X11 connection flush failed (exiting): {err}");
             break;
         }
 
+        let timeout_ms = handler.next_poll_timeout_ms();
         let mut pfd = libc::pollfd {
             fd: server.conn().stream().as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         // SAFETY: `pfd` points to a valid `pollfd` for the live X11 connection socket.
-        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {

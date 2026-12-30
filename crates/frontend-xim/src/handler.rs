@@ -1,15 +1,18 @@
 //! XIM `ServerHandler` implementation delegating all Hangul state to `client-sdk::InputClient`.
 
+use std::time::Instant;
+
 use client_sdk::InputClient;
 use protocol::{KeyResponse, ProtocolKind};
 use x11rb::protocol::xproto::{KeyPressEvent, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
 use xim::x11rb::{HasConnection, X11rbServer};
-use xim::{InputStyle, Server, ServerError, ServerHandler, UserInputContext};
+use xim::{InputStyle, Server, ServerCore, ServerError, ServerHandler, UserInputContext};
 
 use crate::keymap::{
     normalize_x11_keycode, parse_x11_modifiers, PreeditTracker, X11Keymap, XimAction,
 };
 use crate::log::{log_info, log_warn};
+use crate::sync_queue::{key_event_to_xim, IcSyncKey, PendingSyncQueue, QueuedForward};
 
 // X11 KeyPressMask (1 << 0) | KeyReleaseMask (1 << 1)
 const XIM_KEY_EVENT_MASK: u32 = (1 << 0) | (1 << 1);
@@ -32,11 +35,85 @@ impl IcData {
 
 pub struct XimHandler {
     keymap: X11Keymap,
+    current_com_win: u32,
+    sync_queue: PendingSyncQueue,
 }
 
 impl XimHandler {
     pub fn new(keymap: X11Keymap) -> Self {
-        Self { keymap }
+        Self {
+            keymap,
+            current_com_win: 0,
+            sync_queue: PendingSyncQueue::default(),
+        }
+    }
+
+    pub fn set_current_com_win(&mut self, com_win: u32) {
+        self.current_com_win = com_win;
+    }
+
+    pub fn next_poll_timeout_ms(&self) -> libc::c_int {
+        self.sync_queue.next_timeout_ms(Instant::now())
+    }
+
+    /// Sends any `Request::Sync` barriers scheduled during the preceding `filter_event`.
+    ///
+    /// Called strictly after `X11rbServer::filter_event` returns so the server's
+    /// `XIM_SYNC_REPLY` for the client's `ForwardEvent` is already on the wire first.
+    pub fn flush_pending_sync_requests<C: HasConnection>(
+        &mut self,
+        server: &mut X11rbServer<C>,
+    ) -> Result<(), ServerError> {
+        let now = Instant::now();
+        for pending in self.sync_queue.take_sync_requests_to_send(now) {
+            let (client_win, req) = pending.into_request();
+            server.send_req(client_win, req)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes deferred `ForwardEvent`s once the client answers `XIM_SYNC` with `XIM_SYNC_REPLY`.
+    pub fn handle_sync_reply<C: HasConnection>(
+        &mut self,
+        server: &mut X11rbServer<C>,
+        com_win: u32,
+        input_method_id: u16,
+        input_context_id: u16,
+    ) -> Result<(), ServerError> {
+        let key = IcSyncKey {
+            com_win,
+            input_method_id,
+            input_context_id,
+        };
+        let queued = self.sync_queue.on_sync_reply(key);
+        Self::send_queued_forwards(server, queued)
+    }
+
+    /// Fail-open safety net for non-standard clients that never emit `XIM_SYNC_REPLY`.
+    pub fn flush_expired_sync_queues<C: HasConnection>(
+        &mut self,
+        server: &mut X11rbServer<C>,
+    ) -> Result<(), ServerError> {
+        let expired = self.sync_queue.drain_expired(Instant::now());
+        if !expired.is_empty() {
+            log_warn!(
+                "XIM_SYNC_REPLY timeout (>100ms); fail-open flushing {} queued ForwardEvent(s)",
+                expired.len()
+            );
+            Self::send_queued_forwards(server, expired)?;
+        }
+        Ok(())
+    }
+
+    fn send_queued_forwards<C: HasConnection>(
+        server: &mut X11rbServer<C>,
+        queued: Vec<QueuedForward>,
+    ) -> Result<(), ServerError> {
+        for item in queued {
+            let (client_win, req) = item.into_request();
+            server.send_req(client_win, req)?;
+        }
+        Ok(())
     }
 
     pub fn reload_keymap(&mut self, conn: &impl x11rb::connection::Connection) {
@@ -132,6 +209,11 @@ impl<C: HasConnection> ServerHandler<X11rbServer<C>> for XimHandler {
         _server: &mut X11rbServer<C>,
         user_ic: UserInputContext<Self::InputContextData>,
     ) -> Result<(), ServerError> {
+        self.sync_queue.clear_ic(
+            user_ic.ic.client_win(),
+            user_ic.ic.input_method_id().get(),
+            user_ic.ic.input_context_id().get(),
+        );
         // Dropping `user_ic.user_data.client` automatically sends DestroyContext to daemon.
         drop(user_ic);
         log_info!("DestroyIC");
@@ -143,6 +225,11 @@ impl<C: HasConnection> ServerHandler<X11rbServer<C>> for XimHandler {
         server: &mut X11rbServer<C>,
         user_ic: &mut UserInputContext<Self::InputContextData>,
     ) -> Result<String, ServerError> {
+        self.sync_queue.clear_ic(
+            user_ic.ic.client_win(),
+            user_ic.ic.input_method_id().get(),
+            user_ic.ic.input_context_id().get(),
+        );
         let resp = user_ic.user_data.client.reset();
         if user_ic.user_data.preedit.reset().is_some() {
             server.preedit_draw(&mut user_ic.ic, "")?;
@@ -165,6 +252,11 @@ impl<C: HasConnection> ServerHandler<X11rbServer<C>> for XimHandler {
         server: &mut X11rbServer<C>,
         user_ic: &mut UserInputContext<Self::InputContextData>,
     ) -> Result<(), ServerError> {
+        self.sync_queue.clear_ic(
+            user_ic.ic.client_win(),
+            user_ic.ic.input_method_id().get(),
+            user_ic.ic.input_context_id().get(),
+        );
         let resp = user_ic.user_data.client.focus_out();
         Self::apply_response(server, user_ic, &resp)
     }
@@ -196,6 +288,13 @@ impl<C: HasConnection> ServerHandler<X11rbServer<C>> for XimHandler {
             _ => return Ok(false),
         };
 
+        let ic_key = IcSyncKey {
+            com_win: self.current_com_win,
+            input_method_id: user_ic.ic.input_method_id().get(),
+            input_context_id: user_ic.ic.input_context_id().get(),
+        };
+        let client_win = user_ic.ic.client_win();
+
         let modifiers = parse_x11_modifiers(u16::from(xev.state));
         let keysym = self.keymap.lookup_keysym(xev.detail, modifiers);
         let keycode = normalize_x11_keycode(xev.detail);
@@ -204,7 +303,24 @@ impl<C: HasConnection> ServerHandler<X11rbServer<C>> for XimHandler {
             .user_data
             .client
             .key_event(keycode, keysym, modifiers, pressed);
+        let has_commit = resp.commit.as_deref().is_some_and(|s| !s.is_empty());
+
+        // If a subsequent handled key arrives before SyncReply for an earlier
+        // commit+bypass, flush those bypassed events first to preserve order.
+        if resp.handled && self.sync_queue.has_pending(ic_key) {
+            let queued = self.sync_queue.take_ic_events(ic_key);
+            Self::send_queued_forwards(server, queued)?;
+        }
+
         Self::apply_response(server, user_ic, &resp)?;
+
+        if !resp.handled && (has_commit || self.sync_queue.has_pending(ic_key)) {
+            // Defer XIM_FORWARD_EVENT behind an XIM_SYNC barrier so libX11 drains
+            // XPutBackEvent(commit) before receiving the bypassed key event.
+            self.sync_queue
+                .enqueue_bypass(ic_key, client_win, key_event_to_xim(xev));
+            return Ok(true);
+        }
 
         // Returning `Ok(false)` instructs `xim` to call `forward_event` (Bypass).
         Ok(resp.handled)
