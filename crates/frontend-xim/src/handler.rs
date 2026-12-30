@@ -1,71 +1,76 @@
-//! XIM `ServerHandler` implementation delegating all Hangul state to `client-sdk::InputClient`
-//! while enforcing per-IC XIM 1.0 synchronous flow control (`XIM_COMMIT(synchronous=true)` and
-//! `XIM_FORWARD_EVENT(SYNCHRONOUS)`).
+//! XIM 1.0 protocol handler delegating all Hangul state to `client-sdk::InputClient`
+//! while driving per-IC synchronous flow control, root-coordinate cursor translation,
+//! and Fail-Open ghost-preedit recovery.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use client_sdk::InputClient;
 use protocol::ProtocolKind;
+use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{KeyPressEvent, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
-use xim::x11rb::{HasConnection, X11rbServer};
-use xim::{InputStyle, Server, ServerCore, ServerError, ServerHandler, UserInputContext};
+use xim::{ErrorCode, InputStyle};
 
-use crate::keymap::{normalize_x11_keycode, parse_x11_modifiers, PreeditTracker, X11Keymap};
+use crate::keymap::{normalize_x11_keycode, X11Keymap};
 use crate::log::{log_info, log_warn};
-use crate::session::{expand_preedit_plan, key_event_to_xim, IcKey, IcSyncMachine};
+use crate::session::{key_event_to_xim, IcKey, IcSyncMachine};
+use crate::transport::{IcInfo, TransportError, XimCallback, XimTransport};
 
 // X11 KeyPressMask (1 << 0) | KeyReleaseMask (1 << 1)
 const XIM_KEY_EVENT_MASK: u32 = (1 << 0) | (1 << 1);
 
-/// Lightweight marker stored inside `xim::UserInputContext`; full per-IC session
-/// state lives in `XimHandler::sessions` so `XIM_SYNC_REPLY` and fail-open timeouts
-/// can drive queued operations without borrowing `xim::XimConnections`.
-pub struct IcData;
+// Standard XIM InputStyles advertised by Fcitx 5 / kime so GTK3, Qt, Java/JetBrains,
+// Wine, xterm, Emacs, Tk, and Motif clients can all negotiate an InputContext cleanly.
+// Non-`PREEDIT_CALLBACKS` styles operate commit-only while forwarding translated
+// `SpotLocation` cursor coordinates to `daemon` for decoupled HUD receivers.
+const SUPPORTED_INPUT_STYLES: &[InputStyle] = &[
+    InputStyle::PREEDIT_CALLBACKS.union(InputStyle::STATUS_NOTHING),
+    InputStyle::PREEDIT_CALLBACKS.union(InputStyle::STATUS_NONE),
+    InputStyle::PREEDIT_CALLBACKS.union(InputStyle::STATUS_CALLBACKS),
+    InputStyle::PREEDIT_POSITION.union(InputStyle::STATUS_NOTHING),
+    InputStyle::PREEDIT_POSITION.union(InputStyle::STATUS_NONE),
+    InputStyle::PREEDIT_POSITION.union(InputStyle::STATUS_CALLBACKS),
+    InputStyle::PREEDIT_NOTHING.union(InputStyle::STATUS_NOTHING),
+    InputStyle::PREEDIT_NOTHING.union(InputStyle::STATUS_NONE),
+];
 
 struct IcSession {
     client_win: u32,
     client: InputClient,
-    preedit: PreeditTracker,
     sync: IcSyncMachine,
 }
 
 impl IcSession {
-    fn new(client_win: u32, input_style: InputStyle) -> Self {
+    fn new(client_win: u32, input_style: InputStyle, sync_enabled: bool) -> Self {
         let supports_callbacks = input_style.contains(InputStyle::PREEDIT_CALLBACKS);
         Self {
             client_win,
             client: InputClient::new(ProtocolKind::Xim),
-            preedit: PreeditTracker::new(supports_callbacks),
-            sync: IcSyncMachine::default(),
+            sync: IcSyncMachine::new(supports_callbacks, sync_enabled),
         }
     }
 }
 
 pub struct XimHandler {
     keymap: X11Keymap,
-    current_com_win: u32,
+    sync_enabled: bool,
     sessions: HashMap<IcKey, IcSession>,
 }
 
 impl XimHandler {
-    pub fn new(keymap: X11Keymap) -> Self {
+    pub fn new(keymap: X11Keymap, sync_enabled: bool) -> Self {
         Self {
             keymap,
-            current_com_win: 0,
+            sync_enabled,
             sessions: HashMap::new(),
         }
     }
 
-    pub fn set_current_com_win(&mut self, com_win: u32) {
-        self.current_com_win = com_win;
-    }
-
-    pub fn reload_keymap(&mut self, conn: &impl x11rb::connection::Connection) {
+    pub fn reload_keymap(&mut self, conn: &impl Connection) {
         match X11Keymap::load_from_connection(conn) {
             Ok(km) => {
                 self.keymap = km;
-                log_info!("reloaded X11 keyboard mapping");
+                log_info!("reloaded X11 keyboard & modifier mapping");
             }
             Err(err) => {
                 log_warn!("failed to reload X11 keyboard mapping: {err}");
@@ -84,35 +89,12 @@ impl XimHandler {
             .unwrap_or(-1)
     }
 
-    /// Resumes an IC's synchronous state machine upon receiving `XIM_SYNC_REPLY`.
-    ///
-    /// Orphaned replies for already-destroyed ICs are safely ignored (preventing
-    /// `xcb-imdkit#18`-style permanent input freezes).
-    pub fn handle_sync_reply<C: HasConnection>(
-        &mut self,
-        server: &mut X11rbServer<C>,
-        com_win: u32,
-        input_method_id: u16,
-        input_context_id: u16,
-    ) -> Result<(), ServerError> {
-        let key = IcKey {
-            com_win,
-            input_method_id,
-            input_context_id,
-        };
-        if let Some(session) = self.sessions.get_mut(&key) {
-            session.sync.clear_sync();
-            self.drive_session(server, key, Instant::now())?;
-        }
-        Ok(())
-    }
-
     /// Fail-open safety net for non-standard clients that ignore `XimSynFlag` /
     /// `ForwardEventFlag::SYNCHRONOUS` and never emit `XIM_SYNC_REPLY`.
-    pub fn flush_expired_sync_sessions<C: HasConnection>(
+    pub fn flush_expired_sync_sessions<C: Connection>(
         &mut self,
-        server: &mut X11rbServer<C>,
-    ) -> Result<(), ServerError> {
+        transport: &mut XimTransport<C>,
+    ) -> Result<(), TransportError> {
         let now = Instant::now();
         let expired: Vec<IcKey> = self
             .sessions
@@ -122,51 +104,51 @@ impl XimHandler {
 
         for key in expired {
             if let Some(session) = self.sessions.get_mut(&key) {
-                log_warn!(
-                    "XIM_SYNC_REPLY timeout (>100ms) on im={} ic={}; fail-open resuming session",
-                    key.input_method_id,
-                    key.input_context_id
-                );
-                session.sync.clear_sync();
+                let downgraded = session.sync.on_sync_timeout();
+                if downgraded {
+                    log_warn!(
+                        "XIM_SYNC_REPLY repeatedly timed out on im={} ic={}; downgrading IC to async mode",
+                        key.input_method_id,
+                        key.input_context_id
+                    );
+                } else {
+                    log_warn!(
+                        "XIM_SYNC_REPLY timeout (>100ms) on im={} ic={}; fail-open resuming session",
+                        key.input_method_id,
+                        key.input_context_id
+                    );
+                }
             }
-            self.drive_session(server, key, now)?;
+            self.drive_session(transport, key, now)?;
         }
         Ok(())
     }
 
-    fn ic_key(&self, user_ic: &UserInputContext<IcData>) -> IcKey {
-        IcKey {
-            com_win: self.current_com_win,
-            input_method_id: user_ic.ic.input_method_id().get(),
-            input_context_id: user_ic.ic.input_context_id().get(),
+    fn forward_cursor_rect<C: Connection>(&mut self, transport: &XimTransport<C>, ic: &IcInfo) {
+        let spot = &ic.preedit_spot;
+        let line_space = i32::try_from(ic.line_space).unwrap_or(0);
+        if spot.x == 0 && spot.y == 0 && line_space == 0 {
+            return;
         }
-    }
-
-    fn find_session_key(&self, user_ic: &UserInputContext<IcData>) -> Option<IcKey> {
-        let direct = self.ic_key(user_ic);
-        if self.sessions.contains_key(&direct) {
-            return Some(direct);
+        let (root_x, root_y) = ic
+            .target_window()
+            .and_then(|win| transport.translate_to_root(win, spot.x, spot.y))
+            .unwrap_or((spot.x, spot.y));
+        if let Some(session) = self.sessions.get_mut(&ic.key) {
+            let _ = session
+                .client
+                .set_cursor_rect(i32::from(root_x), i32::from(root_y), 0, line_space);
         }
-        let client_win = user_ic.ic.client_win();
-        let im_id = user_ic.ic.input_method_id().get();
-        let ic_id = user_ic.ic.input_context_id().get();
-        self.sessions.iter().find_map(|(&key, session)| {
-            (session.client_win == client_win
-                && key.input_method_id == im_id
-                && key.input_context_id == ic_id)
-                .then_some(key)
-        })
     }
 
     /// Drives an IC's outbound and inbound FIFO queues until both are empty or a
-    /// synchronous wire frame (`XIM_COMMIT(sync=true)` or `XIM_FORWARD_EVENT(SYNCHRONOUS)`)
-    /// is emitted and awaits `XIM_SYNC_REPLY`.
-    fn drive_session<C: HasConnection>(
+    /// synchronous wire barrier is emitted and awaits `XIM_SYNC_REPLY`.
+    fn drive_session<C: Connection>(
         &mut self,
-        server: &mut X11rbServer<C>,
+        transport: &mut XimTransport<C>,
         key: IcKey,
         now: Instant,
-    ) -> Result<(), ServerError> {
+    ) -> Result<(), TransportError> {
         loop {
             let Some(session) = self.sessions.get_mut(&key) else {
                 return Ok(());
@@ -181,7 +163,7 @@ impl XimHandler {
                     .sync
                     .drain_ready_requests(key.input_method_id, key.input_context_id, now);
             for req in reqs {
-                server.send_req(client_win, req)?;
+                transport.send_req(client_win, &req)?;
             }
 
             let Some(session) = self.sessions.get_mut(&key) else {
@@ -200,207 +182,223 @@ impl XimHandler {
                 _ => continue,
             };
 
-            let modifiers = parse_x11_modifiers(u16::from(xev.state));
-            let keysym = self.keymap.lookup_keysym(xev.detail, modifiers);
+            let raw_state = u16::from(xev.state);
+            let modifiers = self.keymap.parse_modifiers(raw_state);
+            let keysym = self.keymap.lookup_keysym_with_state(xev.detail, raw_state);
             let keycode = normalize_x11_keycode(xev.detail);
 
             let resp = session
                 .client
                 .key_event(keycode, keysym, modifiers, pressed);
-            let actions = session.preedit.plan_response(&resp);
+            // If daemon disconnected mid-composition (Fail-Open), clear any stale
+            // underlined preedit on the client before forwarding the bypassed key.
+            let daemon_disconnected = !session.client.is_connected();
             let bypass_xev = (!resp.handled).then(|| key_event_to_xim(&xev));
-            session.sync.enqueue_response_ops(actions, bypass_xev, true);
+            session
+                .sync
+                .enqueue_response(&resp, bypass_xev, true, daemon_disconnected);
         }
     }
 }
 
-impl<C: HasConnection> ServerHandler<X11rbServer<C>> for XimHandler {
-    type InputStyleArray = [InputStyle; 2];
-    type InputContextData = IcData;
-
-    fn new_ic_data(
-        &mut self,
-        _server: &mut X11rbServer<C>,
-        _input_style: InputStyle,
-    ) -> Result<Self::InputContextData, ServerError> {
-        Ok(IcData)
-    }
-
-    fn input_styles(&self) -> Self::InputStyleArray {
-        // Pure input skeleton: On-The-Spot callbacks + Root/Commit-only fallback.
-        // Server-drawn X11 preedit popups are intentionally excluded in M4.1.
-        [
-            InputStyle::PREEDIT_CALLBACKS | InputStyle::STATUS_NOTHING,
-            InputStyle::PREEDIT_NOTHING | InputStyle::STATUS_NOTHING,
-        ]
+impl<C: Connection> XimCallback<C> for XimHandler {
+    fn input_styles(&self) -> &'static [InputStyle] {
+        SUPPORTED_INPUT_STYLES
     }
 
     fn filter_events(&self) -> u32 {
         XIM_KEY_EVENT_MASK
     }
 
-    fn handle_connect(&mut self, _server: &mut X11rbServer<C>) -> Result<(), ServerError> {
+    fn on_connect(&mut self) {
         log_info!("XIM client connected");
-        Ok(())
     }
 
-    fn handle_create_ic(
+    fn on_create_ic(
         &mut self,
-        server: &mut X11rbServer<C>,
-        user_ic: &mut UserInputContext<Self::InputContextData>,
-    ) -> Result<(), ServerError> {
-        let key = self.ic_key(user_ic);
-        let style = user_ic.ic.input_style();
-        let spot = user_ic.ic.preedit_spot();
+        transport: &mut XimTransport<C>,
+        ic: &IcInfo,
+    ) -> Result<(), TransportError> {
+        if ic.locale == "C" || ic.locale == "POSIX" {
+            log_warn!(
+                "XIM client opened with non-UTF-8 locale '{}'; Hangul COMPOUND_TEXT commits may be dropped by libX11",
+                ic.locale
+            );
+        }
 
-        let mut session = IcSession::new(user_ic.ic.client_win(), style);
+        let mut session = IcSession::new(ic.client_win, ic.input_style, self.sync_enabled);
         if let Err(err) = session.client.connect() {
             log_warn!("XIM CreateIC lazy-connect failed (will Fail-Open): {err}");
         }
-        if spot.x != 0 || spot.y != 0 {
-            let _ = session
-                .client
-                .set_cursor_rect(i32::from(spot.x), i32::from(spot.y), 0, 0);
-        }
-        let supports_callbacks = session.preedit.supports_callbacks();
-        self.sessions.insert(key, session);
+        let supports_callbacks = session.sync.supports_callbacks();
+        self.sessions.insert(ic.key, session);
+        self.forward_cursor_rect(transport, ic);
 
         // Keep client->server forwarding asynchronous (`synchronous_event_mask = 0`)
         // so clients never deadlock inside `XFilterEvent` while answering server-driven
         // `XIM_COMMIT(synchronous=true)` / `XIM_FORWARD_EVENT(SYNCHRONOUS)` barriers.
-        server.set_event_mask(&user_ic.ic, XIM_KEY_EVENT_MASK, 0)?;
+        transport.set_event_mask(ic, XIM_KEY_EVENT_MASK, 0)?;
         log_info!(
-            "CreateIC style={style:?} callbacks={supports_callbacks} spot=({}, {})",
-            spot.x,
-            spot.y
+            "CreateIC style={:?} callbacks={} locale={} spot=({}, {})",
+            ic.input_style,
+            supports_callbacks,
+            ic.locale,
+            ic.preedit_spot.x,
+            ic.preedit_spot.y
         );
         Ok(())
     }
 
-    fn handle_destroy_ic(
-        &mut self,
-        _server: &mut X11rbServer<C>,
-        user_ic: UserInputContext<Self::InputContextData>,
-    ) -> Result<(), ServerError> {
-        let client_win = user_ic.ic.client_win();
-        let im_id = user_ic.ic.input_method_id().get();
-        let ic_id = user_ic.ic.input_context_id().get();
+    fn on_destroy_ic(&mut self, key: IcKey) {
         // Removing the session drops `InputClient` (sending DestroyContext to daemon)
-        // and discards any in-flight sync state cleanly.
-        self.sessions.retain(|key, session| {
-            !(session.client_win == client_win
-                && key.input_method_id == im_id
-                && key.input_context_id == ic_id)
-        });
-        log_info!("DestroyIC");
-        Ok(())
+        // and cleanly discards any in-flight sync state.
+        if self.sessions.remove(&key).is_some() {
+            log_info!(
+                "DestroyIC im={} ic={}",
+                key.input_method_id,
+                key.input_context_id
+            );
+        }
     }
 
-    fn handle_reset_ic(
+    fn on_reset_ic(
         &mut self,
-        server: &mut X11rbServer<C>,
-        user_ic: &mut UserInputContext<Self::InputContextData>,
-    ) -> Result<String, ServerError> {
-        let Some(key) = self.find_session_key(user_ic) else {
+        transport: &mut XimTransport<C>,
+        ic: &IcInfo,
+    ) -> Result<String, TransportError> {
+        let Some(session) = self.sessions.get_mut(&ic.key) else {
             return Ok(String::new());
         };
-        let Some(session) = self.sessions.get_mut(&key) else {
-            return Ok(String::new());
-        };
-
-        session.sync.clear_all();
+        session.sync.clear_queues();
         let resp = session.client.reset();
         let client_win = session.client_win;
-        if let Some(clear_plan) = session.preedit.reset() {
-            for req in expand_preedit_plan(key.input_method_id, key.input_context_id, &clear_plan) {
-                server.send_req(client_win, req)?;
-            }
+        let clear_reqs = session
+            .sync
+            .reset_wire_preedit(ic.key.input_method_id, ic.key.input_context_id);
+        for req in clear_reqs {
+            transport.send_req(client_win, &req)?;
         }
-        // Return the flushed commit string via XIM_RESET_IC_REPLY without double-committing.
+        // Return flushed commit string via XIM_RESET_IC_REPLY without double-committing.
         Ok(resp.commit.unwrap_or_default())
     }
 
-    fn handle_set_focus(
-        &mut self,
-        _server: &mut X11rbServer<C>,
-        user_ic: &mut UserInputContext<Self::InputContextData>,
-    ) -> Result<(), ServerError> {
-        if let Some(key) = self.find_session_key(user_ic) {
-            if let Some(session) = self.sessions.get_mut(&key) {
-                let _ = session.client.focus_in();
-            }
+    fn on_set_focus(&mut self, ic: &IcInfo) {
+        if let Some(session) = self.sessions.get_mut(&ic.key) {
+            let _ = session.client.focus_in();
         }
-        Ok(())
     }
 
-    fn handle_unset_focus(
+    fn on_unset_focus(
         &mut self,
-        server: &mut X11rbServer<C>,
-        user_ic: &mut UserInputContext<Self::InputContextData>,
-    ) -> Result<(), ServerError> {
-        let Some(key) = self.find_session_key(user_ic) else {
+        transport: &mut XimTransport<C>,
+        ic: &IcInfo,
+    ) -> Result<(), TransportError> {
+        let Some(session) = self.sessions.get_mut(&ic.key) else {
             return Ok(());
         };
-        let Some(session) = self.sessions.get_mut(&key) else {
-            return Ok(());
-        };
-
-        session.sync.clear_all();
+        session.sync.clear_queues();
         let resp = session.client.focus_out();
-        let actions = session.preedit.plan_response(&resp);
         let client_win = session.client_win;
-        // On focus loss, flush synchronously-free so an unfocused widget does not
-        // hold a sync barrier waiting for a lookup that may only occur on refocus.
-        session.sync.enqueue_response_ops(actions, None, false);
+        // On focus loss, flush without arming a sync barrier so an unfocused widget
+        // never waits for a lookup that may only happen when refocused.
+        let force_clear = session.sync.has_active_preedit() && resp.preedit.is_none();
+        session
+            .sync
+            .enqueue_response(&resp, None, false, force_clear);
         let reqs = session.sync.drain_ready_requests(
-            key.input_method_id,
-            key.input_context_id,
+            ic.key.input_method_id,
+            ic.key.input_context_id,
             Instant::now(),
         );
         for req in reqs {
-            server.send_req(client_win, req)?;
+            transport.send_req(client_win, &req)?;
         }
         Ok(())
     }
 
-    fn handle_set_ic_values(
+    fn on_set_ic_values(
         &mut self,
-        _server: &mut X11rbServer<C>,
-        user_ic: &mut UserInputContext<Self::InputContextData>,
-    ) -> Result<(), ServerError> {
-        // Forward updated SpotLocation to daemon without re-sending preedit_draw
+        transport: &mut XimTransport<C>,
+        ic: &IcInfo,
+    ) -> Result<(), TransportError> {
+        // Forward translated SpotLocation to daemon without re-sending PreeditDraw
         // (avoids GTK3 XIM echo loops when cursor moves during preedit).
-        let spot = user_ic.ic.preedit_spot();
-        if let Some(key) = self.find_session_key(user_ic) {
+        self.forward_cursor_rect(transport, ic);
+        Ok(())
+    }
+
+    fn on_forward_event(
+        &mut self,
+        transport: &mut XimTransport<C>,
+        ic: &IcInfo,
+        xev: &KeyPressEvent,
+    ) -> Result<(), TransportError> {
+        if !matches!(xev.response_type & 0x7f, KEY_PRESS_EVENT | KEY_RELEASE_EVENT) {
+            return Ok(());
+        }
+        if let Some(session) = self.sessions.get_mut(&ic.key) {
+            session.sync.push_inbound(*xev);
+        }
+        self.drive_session(transport, ic.key, Instant::now())
+    }
+
+    fn on_sync_reply(
+        &mut self,
+        transport: &mut XimTransport<C>,
+        key: IcKey,
+    ) -> Result<(), TransportError> {
+        if let Some(session) = self.sessions.get_mut(&key) {
+            session.sync.on_sync_reply();
+            self.drive_session(transport, key, Instant::now())?;
+        }
+        Ok(())
+    }
+
+    fn on_preedit_start_reply(&mut self, key: IcKey, return_value: i32) {
+        if return_value == 0 {
             if let Some(session) = self.sessions.get_mut(&key) {
-                let _ = session
-                    .client
-                    .set_cursor_rect(i32::from(spot.x), i32::from(spot.y), 0, 0);
+                log_warn!(
+                    "client rejected PreeditStart (return_value=0) on im={} ic={}; falling back to commit-only",
+                    key.input_method_id,
+                    key.input_context_id
+                );
+                session.sync.disable_preedit_callbacks();
+            }
+        }
+    }
+
+    fn on_xim_error(
+        &mut self,
+        transport: &mut XimTransport<C>,
+        key: Option<IcKey>,
+        code: ErrorCode,
+        detail: &str,
+    ) -> Result<(), TransportError> {
+        log_warn!("XIM_ERROR from client: code={code:?} detail={detail:?} key={key:?}");
+        if let Some(ic_key) = key {
+            if let Some(session) = self.sessions.get_mut(&ic_key) {
+                if session.sync.on_xim_error() {
+                    self.drive_session(transport, ic_key, Instant::now())?;
+                }
             }
         }
         Ok(())
     }
+}
 
-    fn handle_forward_event(
-        &mut self,
-        server: &mut X11rbServer<C>,
-        user_ic: &mut UserInputContext<Self::InputContextData>,
-        xev: &KeyPressEvent,
-    ) -> Result<bool, ServerError> {
-        if !matches!(xev.response_type & 0x7f, KEY_PRESS_EVENT | KEY_RELEASE_EVENT) {
-            return Ok(false);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let Some(key) = self.find_session_key(user_ic) else {
-            return Ok(false);
-        };
-        if let Some(session) = self.sessions.get_mut(&key) {
-            session.sync.push_inbound(*xev);
-        }
-        self.drive_session(server, key, Instant::now())?;
-
-        // Always return `Ok(true)`: `XimSession` owns all outbound `Preedit*`,
-        // `XIM_COMMIT(synchronous=true)`, and `XIM_FORWARD_EVENT(SYNCHRONOUS)` framing.
-        Ok(true)
+    #[test]
+    fn supported_input_styles_cover_callbacks_position_and_nothing() {
+        assert!(SUPPORTED_INPUT_STYLES
+            .contains(&InputStyle::PREEDIT_CALLBACKS.union(InputStyle::STATUS_NOTHING)));
+        assert!(SUPPORTED_INPUT_STYLES
+            .contains(&InputStyle::PREEDIT_POSITION.union(InputStyle::STATUS_NOTHING)));
+        assert!(SUPPORTED_INPUT_STYLES
+            .contains(&InputStyle::PREEDIT_NOTHING.union(InputStyle::STATUS_NOTHING)));
+        assert!(SUPPORTED_INPUT_STYLES
+            .contains(&InputStyle::PREEDIT_POSITION.union(InputStyle::STATUS_NONE)));
     }
 }

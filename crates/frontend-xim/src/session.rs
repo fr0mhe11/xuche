@@ -2,35 +2,36 @@
 //!
 //! In XIM 1.0 (§4.7.17) and `libX11` (`imDefLkup.c`), both `XIM_COMMIT` and
 //! server->client `XIM_FORWARD_EVENT` inject events onto `libX11`'s LIFO
-//! `XPutBackEvent` stack. To prevent rapid-typing inversions (such as Space
-//! landing before a just-committed Hangul syllable), every `XIM_COMMIT` during
-//! key processing sets `syncronous = true` (`XimSynFlag`) and every forwarded
-//! key sets `ForwardEventFlag::SYNCHRONOUS`.
-//!
-//! While an IC awaits `XIM_SYNC_REPLY`, remaining outbound wire operations and
-//! newly arriving client key events are queued in per-IC FIFO order and resumed
-//! strictly on `XIM_SYNC_REPLY` (with a 100ms fail-open timeout for non-standard
-//! clients).
+//! `XPutBackEvent` stack. To prevent rapid-typing inversions:
+//! - Every `XIM_COMMIT` during key processing sets `syncronous = true` (`XimSynFlag`).
+//! - Bypassed `KeyPress` `XIM_FORWARD_EVENT` sets `ForwardEventFlag::SYNCHRONOUS`.
+//! - Bypassed `KeyRelease` uses `ForwardEventFlag::empty()` (releases never insert text,
+//!   and avoids false 100ms stalls in clients that skip `XFilterEvent` on re-injected releases).
+//! - `PreeditTracker` is mutated strictly at wire-emission time inside `drain_ready_requests`,
+//!   guaranteeing `UnsetFocus`/`ResetIC` can never emit `PreeditDone` for unsent queued preedits.
+//! - A per-IC fail-open circuit-breaker downgrades broken clients that never reply to
+//!   `XimSynFlag` after 3 consecutive 100ms timeouts.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use x11rb::protocol::xproto::KeyPressEvent;
+use protocol::KeyResponse;
+use x11rb::protocol::xproto::{KeyPressEvent, KEY_RELEASE_EVENT};
 use xim::{CommitData, Feedback, ForwardEventFlag, PreeditDrawStatus, Request, XEvent};
 
-use crate::keymap::{PreeditDrawPlan, XimAction};
+use crate::keymap::{PreeditDrawPlan, PreeditTracker};
 
 /// Fail-open deadline for non-standard XIM clients that never answer `XimSynFlag`.
 pub const SYNC_REPLY_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Consecutive timeouts with zero prior `SyncReply` before downgrading a broken IC to async.
+const CIRCUIT_BREAKER_THRESHOLD: u8 = 3;
 
 // ISO-2022 UTF-8 escape sequences for X11 COMPOUND_TEXT (identical to `xim-ctext 0.5.1`).
 const CTEXT_UTF8_START: &[u8] = &[0x1B, 0x25, 0x47];
 const CTEXT_UTF8_END: &[u8] = &[0x1B, 0x25, 0x40];
 
 /// Uniquely identifies an XIM InputContext across multiple X11 client connections.
-///
-/// `com_win` is the per-connection communication window carried on `_XIM_PROTOCOL`
-/// `ClientMessage` events, preventing `(im_id, ic_id)` collisions between clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IcKey {
     pub com_win: u32,
@@ -47,8 +48,7 @@ pub fn utf8_to_compound_text(text: &str) -> Vec<u8> {
     out
 }
 
-/// Converts an `x11rb` `KeyPressEvent` / `KeyReleaseEvent` into `xim::XEvent`
-/// using the exact field mapping from `xim 0.6.0`.
+/// Converts an `x11rb` `KeyPressEvent` / `KeyReleaseEvent` into `xim::XEvent`.
 pub fn key_event_to_xim(xev: &KeyPressEvent) -> XEvent {
     XEvent {
         response_type: xev.response_type,
@@ -67,22 +67,7 @@ pub fn key_event_to_xim(xev: &KeyPressEvent) -> XEvent {
     }
 }
 
-/// Peeks a format-8 `_XIM_PROTOCOL` `ClientMessage` payload for `Request::SyncReply`.
-///
-/// `XIM_SYNC_REPLY` is 8 bytes on the wire (always fits within the 20-byte
-/// format-8 `ClientMessage` transport limit).
-pub fn parse_sync_reply(data: &[u8]) -> Option<(u16, u16)> {
-    match xim::read::<Request>(data) {
-        Ok(Request::SyncReply {
-            input_method_id,
-            input_context_id,
-        }) => Some((input_method_id, input_context_id)),
-        _ => None,
-    }
-}
-
-/// Expands a `PreeditDrawPlan` into XIM wire requests (`PreeditStart` / `PreeditDraw` /
-/// `PreeditDone`), matching `xim 0.6.0`'s `Server::preedit_draw` wire format.
+/// Expands a wire-time `PreeditDrawPlan` into XIM wire requests.
 pub fn expand_preedit_plan(
     input_method_id: u16,
     input_context_id: u16,
@@ -135,26 +120,56 @@ pub fn expand_preedit_plan(
     reqs
 }
 
-/// Ordered outbound wire operations queued for an InputContext.
+/// Ordered outbound operations queued for an InputContext.
+///
+/// `SetPreedit` carries the target text (rather than a pre-baked `PreeditDrawPlan`)
+/// so `PreeditTracker` only advances when the op is actually emitted to the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundOp {
-    Preedit(PreeditDrawPlan),
+    SetPreedit(String),
     Commit { text: String, synchronous: bool },
-    Forward(XEvent),
+    Forward { xev: XEvent, synchronous: bool },
 }
 
-/// Pure per-IC XIM 1.0 synchronous flow-control state machine.
-#[derive(Debug, Default)]
+/// Pure per-IC XIM 1.0 synchronous flow-control state machine + wire preedit tracker.
+#[derive(Debug)]
 pub struct IcSyncMachine {
+    preedit: PreeditTracker,
+    sync_enabled: bool,
+    ever_received_sync_reply: bool,
+    consecutive_timeouts: u8,
     sync_sent_at: Option<Instant>,
     outbound: VecDeque<OutboundOp>,
     inbound: VecDeque<KeyPressEvent>,
 }
 
 impl IcSyncMachine {
-    /// Returns `true` while awaiting `XIM_SYNC_REPLY` from the client.
+    pub const fn new(supports_callbacks: bool, sync_enabled: bool) -> Self {
+        Self {
+            preedit: PreeditTracker::new(supports_callbacks),
+            sync_enabled,
+            ever_received_sync_reply: false,
+            consecutive_timeouts: 0,
+            sync_sent_at: None,
+            outbound: VecDeque::new(),
+            inbound: VecDeque::new(),
+        }
+    }
+
+    pub const fn supports_callbacks(&self) -> bool {
+        self.preedit.supports_callbacks()
+    }
+
+    pub const fn has_active_preedit(&self) -> bool {
+        self.preedit.is_active()
+    }
+
     pub fn is_waiting_sync(&self) -> bool {
         self.sync_sent_at.is_some()
+    }
+
+    pub fn disable_preedit_callbacks(&mut self) {
+        self.preedit.disable_callbacks();
     }
 
     pub fn push_inbound(&mut self, xev: KeyPressEvent) {
@@ -165,34 +180,58 @@ impl IcSyncMachine {
         self.inbound.pop_front()
     }
 
-    /// Appends ordered preedit/commit actions and an optional bypassed `ForwardEvent`.
-    pub fn enqueue_response_ops(
+    /// Enqueues ordered high-level wire operations derived from a daemon `KeyResponse`.
+    ///
+    /// Preedit clears/updates are NOT applied to `PreeditTracker` until emitted on the wire.
+    pub fn enqueue_response(
         &mut self,
-        actions: Vec<XimAction>,
+        resp: &KeyResponse,
         bypass_xev: Option<XEvent>,
-        sync_commit: bool,
+        allow_sync_commit: bool,
+        force_clear_preedit: bool,
     ) {
-        for action in actions {
-            match action {
-                XimAction::DrawPreedit(plan) => {
-                    self.outbound.push_back(OutboundOp::Preedit(plan));
-                }
-                XimAction::Commit(text) => {
-                    self.outbound.push_back(OutboundOp::Commit {
-                        text,
-                        synchronous: sync_commit,
-                    });
+        let commit_text = resp.commit.as_deref().filter(|s| !s.is_empty());
+        let sync_commit = allow_sync_commit && self.sync_enabled;
+
+        if let Some(text) = commit_text {
+            // Clear any wire-active preedit before committing, then draw follow-up preedit
+            // (e.g. 도깨비불) only after the client consumes the commit.
+            if self.preedit.supports_callbacks() {
+                self.outbound.push_back(OutboundOp::SetPreedit(String::new()));
+            }
+            self.outbound.push_back(OutboundOp::Commit {
+                text: text.to_string(),
+                synchronous: sync_commit,
+            });
+            if self.preedit.supports_callbacks() {
+                if let Some(preedit) = resp.preedit.as_deref().filter(|s| !s.is_empty()) {
+                    self.outbound
+                        .push_back(OutboundOp::SetPreedit(preedit.to_string()));
                 }
             }
+        } else if self.preedit.supports_callbacks() {
+            if let Some(preedit) = resp.preedit.as_deref() {
+                self.outbound
+                    .push_back(OutboundOp::SetPreedit(preedit.to_string()));
+            } else if force_clear_preedit && self.preedit.is_active() {
+                self.outbound.push_back(OutboundOp::SetPreedit(String::new()));
+            }
         }
+
         if let Some(xev) = bypass_xev {
-            self.outbound.push_back(OutboundOp::Forward(xev));
+            // KeyRelease never inserts text into widgets, and some X11 clients skip
+            // XFilterEvent on re-injected KeyRelease; keep KeyRelease async to avoid
+            // spurious 100ms stalls while preserving strict KeyPress ordering.
+            let is_release = (xev.response_type & 0x7f) == KEY_RELEASE_EVENT;
+            self.outbound.push_back(OutboundOp::Forward {
+                xev,
+                synchronous: self.sync_enabled && !is_release,
+            });
         }
     }
 
-    /// Drains ready outbound wire requests until the queue is empty or a
-    /// synchronous barrier (`XIM_COMMIT(sync=true)` or `XIM_FORWARD_EVENT(SYNCHRONOUS)`)
-    /// is emitted.
+    /// Drains ready outbound wire requests, advancing `PreeditTracker` strictly at
+    /// wire-emission time and pausing after any synchronous barrier.
     pub fn drain_ready_requests(
         &mut self,
         input_method_id: u16,
@@ -206,12 +245,14 @@ impl IcSyncMachine {
                 break;
             };
             match op {
-                OutboundOp::Preedit(plan) => {
-                    reqs.extend(expand_preedit_plan(
-                        input_method_id,
-                        input_context_id,
-                        &plan,
-                    ));
+                OutboundOp::SetPreedit(text) => {
+                    if let Some(plan) = self.preedit.plan_text(&text) {
+                        reqs.extend(expand_preedit_plan(
+                            input_method_id,
+                            input_context_id,
+                            &plan,
+                        ));
+                    }
                 }
                 OutboundOp::Commit { text, synchronous } => {
                     reqs.push(Request::Commit {
@@ -227,16 +268,23 @@ impl IcSyncMachine {
                         break;
                     }
                 }
-                OutboundOp::Forward(xev) => {
+                OutboundOp::Forward { xev, synchronous } => {
+                    let flag = if synchronous {
+                        ForwardEventFlag::SYNCHRONOUS
+                    } else {
+                        ForwardEventFlag::empty()
+                    };
                     reqs.push(Request::ForwardEvent {
                         input_method_id,
                         input_context_id,
                         serial_number: 0,
-                        flag: ForwardEventFlag::SYNCHRONOUS,
+                        flag,
                         xev,
                     });
-                    self.sync_sent_at = Some(now);
-                    break;
+                    if synchronous {
+                        self.sync_sent_at = Some(now);
+                        break;
+                    }
                 }
             }
         }
@@ -244,27 +292,59 @@ impl IcSyncMachine {
         reqs
     }
 
-    /// Clears the in-flight sync barrier upon receiving `XIM_SYNC_REPLY` (or fail-open expiry).
-    pub fn clear_sync(&mut self) -> bool {
+    /// Clears wire-active preedit immediately (used on `ResetIC`), returning the wire
+    /// clear requests only if a preedit was actually emitted to the client.
+    pub fn reset_wire_preedit(
+        &mut self,
+        input_method_id: u16,
+        input_context_id: u16,
+    ) -> Vec<Request> {
+        match self.preedit.reset() {
+            Some(plan) => expand_preedit_plan(input_method_id, input_context_id, &plan),
+            None => Vec::new(),
+        }
+    }
+
+    /// Records a real `XIM_SYNC_REPLY` from the client and clears the sync barrier.
+    pub fn on_sync_reply(&mut self) -> bool {
+        self.ever_received_sync_reply = true;
+        self.consecutive_timeouts = 0;
         self.sync_sent_at.take().is_some()
     }
 
-    /// Drops all queued inbound/outbound operations and resets sync state
-    /// (used on `ResetIC`, `UnsetFocus`, and `DestroyIC`).
-    pub fn clear_all(&mut self) {
+    /// Unblocks an in-flight sync barrier if the client replied with `XIM_ERROR`.
+    pub fn on_xim_error(&mut self) -> bool {
+        self.sync_sent_at.take().is_some()
+    }
+
+    /// Handles a 100ms fail-open timeout; returns `true` if the circuit-breaker
+    /// downgraded this IC to async mode after repeated non-responses.
+    pub fn on_sync_timeout(&mut self) -> bool {
+        self.sync_sent_at = None;
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        if !self.ever_received_sync_reply
+            && self.sync_enabled
+            && self.consecutive_timeouts >= CIRCUIT_BREAKER_THRESHOLD
+        {
+            self.sync_enabled = false;
+            return true;
+        }
+        false
+    }
+
+    /// Drops queued inbound/outbound operations and resets sync wait without touching
+    /// the accurately tracked wire-emitted `PreeditTracker` state.
+    pub fn clear_queues(&mut self) {
         self.sync_sent_at = None;
         self.outbound.clear();
         self.inbound.clear();
     }
 
-    /// Returns `true` if the in-flight `XIM_SYNC_REPLY` wait has reached `SYNC_REPLY_TIMEOUT`.
     pub fn is_expired(&self, now: Instant) -> bool {
         self.sync_sent_at
             .is_some_and(|sent_at| now.saturating_duration_since(sent_at) >= SYNC_REPLY_TIMEOUT)
     }
 
-    /// Returns the remaining duration in milliseconds until `SYNC_REPLY_TIMEOUT`,
-    /// or `None` if no sync barrier is active.
     pub fn remaining_timeout_ms(&self, now: Instant) -> Option<libc::c_int> {
         let sent_at = self.sync_sent_at?;
         let rem = SYNC_REPLY_TIMEOUT.saturating_sub(now.saturating_duration_since(sent_at));
@@ -282,19 +362,13 @@ impl IcSyncMachine {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use protocol::KeyResponse;
-    use x11rb::protocol::xproto::{KeyButMask, KEY_PRESS_EVENT};
-    use xim::write_to_vec;
-
-    use crate::keymap::PreeditTracker;
+    use x11rb::protocol::xproto::{KeyButMask, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
 
     use super::*;
 
-    fn sample_key_press(detail: u8) -> KeyPressEvent {
+    fn sample_key_event(response_type: u8, detail: u8) -> KeyPressEvent {
         KeyPressEvent {
-            response_type: KEY_PRESS_EVENT,
+            response_type,
             detail,
             sequence: 11,
             time: 5000,
@@ -312,43 +386,46 @@ mod tests {
 
     #[test]
     fn rapid_ga_plus_na_plus_space_enforces_strict_sync_barriers() {
-        // Reproduces rapid `"가|"` + `s` -> `k` (도깨비불) -> `Space` burst.
-        let mut tracker = PreeditTracker::new(true);
-        let mut sm = IcSyncMachine::default();
+        let mut sm = IcSyncMachine::new(true, true);
         let t0 = Instant::now();
 
-        // Pre-existing preedit "가"
-        let init_actions = tracker.plan_response(&KeyResponse {
-            handled: true,
-            commit: None,
-            preedit: Some("가".into()),
-        });
-        sm.enqueue_response_ops(init_actions, None, true);
-        let init_reqs = sm.drain_ready_requests(1, 1, t0);
-        assert_eq!(init_reqs.len(), 2); // PreeditStart + PreeditDraw("가")
-        assert!(!sm.is_waiting_sync());
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("가".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        assert_eq!(sm.drain_ready_requests(1, 1, t0).len(), 2); // Start + Draw("가")
 
-        // 1) 's' -> preedit "간" (no sync barrier needed)
-        let s_actions = tracker.plan_response(&KeyResponse {
-            handled: true,
-            commit: None,
-            preedit: Some("간".into()),
-        });
-        sm.enqueue_response_ops(s_actions, None, true);
-        let s_reqs = sm.drain_ready_requests(1, 1, t0);
-        assert_eq!(s_reqs.len(), 1); // PreeditDraw("간")
-        assert!(!sm.is_waiting_sync());
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("간".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        assert_eq!(sm.drain_ready_requests(1, 1, t0).len(), 1); // Draw("간")
 
-        // 2) 'k' (도깨비불) -> commit("가") + preedit("나")
-        let k_actions = tracker.plan_response(&KeyResponse {
-            handled: true,
-            commit: Some("가".into()),
-            preedit: Some("나".into()),
-        });
-        sm.enqueue_response_ops(k_actions, None, true);
+        // 도깨비불: commit("가", sync=true) pauses BEFORE emitting PreeditStart("나").
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: Some("가".into()),
+                preedit: Some("나".into()),
+            },
+            None,
+            true,
+            false,
+        );
         let k_reqs = sm.drain_ready_requests(1, 1, t0);
-        // Must clear preedit and emit synchronous Commit("가"), holding Preedit("나")!
-        assert_eq!(k_reqs.len(), 3);
+        assert_eq!(k_reqs.len(), 3); // Draw("") + Done + Commit("가", sync=true)
         assert!(matches!(k_reqs[0], Request::PreeditDraw { .. }));
         assert!(matches!(k_reqs[1], Request::PreeditDone { .. }));
         assert_eq!(
@@ -363,56 +440,43 @@ mod tests {
             }
         );
         assert!(sm.is_waiting_sync());
+        // Wire preedit is NOT active yet because "나" has not been sent!
+        assert!(!sm.has_active_preedit());
 
-        // 3) Rapid Space arrives BEFORE client sends SyncReply for "가":
-        //    Space must stay queued in `inbound` (not even sent to daemon yet).
-        let space_ev = sample_key_press(65);
+        // Rapid Space arrives before SyncReply #1 -> queued in inbound.
+        let space_ev = sample_key_event(KEY_PRESS_EVENT, 65);
         sm.push_inbound(space_ev);
         assert!(sm.drain_ready_requests(1, 1, t0).is_empty());
 
-        // 4) SyncReply #1 arrives (client consumed "가" via Xutf8LookupString):
-        //    Drains held PreeditStart + PreeditDraw("나") first!
-        assert!(sm.clear_sync());
+        // SyncReply #1 -> drains PreeditStart + PreeditDraw("나") now!
+        assert!(sm.on_sync_reply());
         let after_sync1 = sm.drain_ready_requests(1, 1, t0);
         assert_eq!(after_sync1.len(), 2);
         assert!(matches!(after_sync1[0], Request::PreeditStart { .. }));
         assert!(matches!(after_sync1[1], Request::PreeditDraw { .. }));
-        assert!(!sm.is_waiting_sync());
+        assert!(sm.has_active_preedit());
 
-        // Now pop queued Space from `inbound`, run daemon -> commit("나") + bypass(Space)
-        let popped = sm.pop_inbound().expect("Space must remain queued in FIFO");
-        assert_eq!(popped.detail, 65);
-        let space_actions = tracker.plan_response(&KeyResponse {
-            handled: false,
-            commit: Some("나".into()),
-            preedit: Some(String::new()),
-        });
-        sm.enqueue_response_ops(space_actions, Some(key_event_to_xim(&popped)), true);
-
-        let space_commit_reqs = sm.drain_ready_requests(1, 1, t0);
-        // Must clear preedit and emit synchronous Commit("나"), holding ForwardEvent(Space)!
-        assert_eq!(space_commit_reqs.len(), 3);
-        assert!(matches!(space_commit_reqs[0], Request::PreeditDraw { .. }));
-        assert!(matches!(space_commit_reqs[1], Request::PreeditDone { .. }));
-        assert_eq!(
-            space_commit_reqs[2],
-            Request::Commit {
-                input_method_id: 1,
-                input_context_id: 1,
-                data: CommitData::Chars {
-                    commited: utf8_to_compound_text("나"),
-                    syncronous: true,
-                },
-            }
+        // Pop Space -> commit("나", sync=true) holds ForwardEvent(Space).
+        let popped = sm.pop_inbound().expect("Space queued");
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: false,
+                commit: Some("나".into()),
+                preedit: Some(String::new()),
+            },
+            Some(key_event_to_xim(&popped)),
+            true,
+            false,
         );
+        let space_commit = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(space_commit.len(), 3);
         assert!(sm.is_waiting_sync());
+        assert!(!sm.has_active_preedit());
 
-        // 5) SyncReply #2 arrives (client consumed "나" via Xutf8LookupString -> "가나|"):
-        //    Now emits ForwardEvent(Space, flag=SYNCHRONOUS)!
-        assert!(sm.clear_sync());
-        let fwd_reqs = sm.drain_ready_requests(1, 1, t0);
+        // SyncReply #2 -> emits ForwardEvent(Space, SYNCHRONOUS).
+        assert!(sm.on_sync_reply());
         assert_eq!(
-            fwd_reqs,
+            sm.drain_ready_requests(1, 1, t0),
             vec![Request::ForwardEvent {
                 input_method_id: 1,
                 input_context_id: 1,
@@ -423,11 +487,146 @@ mod tests {
         );
         assert!(sm.is_waiting_sync());
 
-        // 6) SyncReply #3 arrives (client processed Space -> "가나 |"): idle.
-        assert!(sm.clear_sync());
-        assert!(sm.drain_ready_requests(1, 1, t0).is_empty());
-        assert!(sm.pop_inbound().is_none());
+        assert!(sm.on_sync_reply());
         assert!(!sm.is_waiting_sync());
+    }
+
+    #[test]
+    fn unset_focus_while_preedit_queued_does_not_emit_spurious_preedit_done() {
+        // Regression test for P0-1: PreeditTracker stays synced to wire-emitted state.
+        let mut sm = IcSyncMachine::new(true, true);
+        let t0 = Instant::now();
+
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("간".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        let _ = sm.drain_ready_requests(1, 1, t0);
+        assert!(sm.has_active_preedit());
+
+        // 도깨비불 emits PreeditDone + Commit("가", sync=true); "나" stays queued unsent!
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: Some("가".into()),
+                preedit: Some("나".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        let _ = sm.drain_ready_requests(1, 1, t0);
+        assert!(!sm.has_active_preedit());
+
+        // UnsetFocus/ResetIC drops queued unsent "나" -> wire preedit is already closed,
+        // so reset_wire_preedit must emit ZERO spurious PreeditDraw/PreeditDone packets!
+        sm.clear_queues();
+        assert!(sm.reset_wire_preedit(1, 1).is_empty());
+    }
+
+    #[test]
+    fn key_release_is_forwarded_asynchronously_while_key_press_is_synchronous() {
+        let mut sm = IcSyncMachine::new(true, true);
+        let t0 = Instant::now();
+
+        let rel = sample_key_event(KEY_RELEASE_EVENT, 65);
+        sm.enqueue_response(
+            &KeyResponse::bypass(),
+            Some(key_event_to_xim(&rel)),
+            true,
+            false,
+        );
+        let reqs = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(
+            reqs,
+            vec![Request::ForwardEvent {
+                input_method_id: 1,
+                input_context_id: 1,
+                serial_number: 0,
+                flag: ForwardEventFlag::empty(),
+                xev: key_event_to_xim(&rel),
+            }]
+        );
+        assert!(!sm.is_waiting_sync());
+    }
+
+    #[test]
+    fn circuit_breaker_downgrades_broken_client_after_three_timeouts_with_no_reply() {
+        let mut sm = IcSyncMachine::new(true, true);
+        let t0 = Instant::now();
+
+        for attempt in 1..=3 {
+            sm.enqueue_response(
+                &KeyResponse::bypass(),
+                Some(key_event_to_xim(&sample_key_event(KEY_PRESS_EVENT, 38))),
+                true,
+                false,
+            );
+            let reqs = sm.drain_ready_requests(1, 1, t0);
+            assert!(matches!(
+                reqs[0],
+                Request::ForwardEvent {
+                    flag: ForwardEventFlag::SYNCHRONOUS,
+                    ..
+                }
+            ));
+            let downgraded = sm.on_sync_timeout();
+            assert_eq!(downgraded, attempt == 3);
+        }
+
+        // Subsequent events on this broken IC no longer stall for 100ms.
+        sm.enqueue_response(
+            &KeyResponse::bypass(),
+            Some(key_event_to_xim(&sample_key_event(KEY_PRESS_EVENT, 38))),
+            true,
+            false,
+        );
+        let reqs = sm.drain_ready_requests(1, 1, t0);
+        assert!(matches!(
+            reqs[0],
+            Request::ForwardEvent { flag, .. } if flag.is_empty()
+        ));
+        assert!(!sm.is_waiting_sync());
+    }
+
+    #[test]
+    fn fail_open_disconnect_clears_stale_active_preedit_before_bypass_forward() {
+        let mut sm = IcSyncMachine::new(true, true);
+        let t0 = Instant::now();
+
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("한".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        let _ = sm.drain_ready_requests(1, 1, t0);
+        assert!(sm.has_active_preedit());
+
+        // Daemon crashed: bypass response with force_clear_preedit = true clears "한" first.
+        let ev = sample_key_event(KEY_PRESS_EVENT, 38);
+        sm.enqueue_response(
+            &KeyResponse::bypass(),
+            Some(key_event_to_xim(&ev)),
+            true,
+            true,
+        );
+        let reqs = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(reqs.len(), 3);
+        assert!(matches!(reqs[0], Request::PreeditDraw { .. }));
+        assert!(matches!(reqs[1], Request::PreeditDone { .. }));
+        assert!(matches!(reqs[2], Request::ForwardEvent { .. }));
+        assert!(!sm.has_active_preedit());
     }
 
     #[test]
@@ -441,113 +640,45 @@ mod tests {
     }
 
     #[test]
-    fn per_ic_isolation_prevents_destroyed_ic_sync_reply_from_affecting_other_ics() {
-        let mut sessions: HashMap<IcKey, IcSyncMachine> = HashMap::new();
-        let key_a = IcKey {
-            com_win: 100,
-            input_method_id: 1,
-            input_context_id: 1,
-        };
-        let key_b = IcKey {
-            com_win: 200,
-            input_method_id: 1,
-            input_context_id: 1,
-        };
+    fn xim_error_unblocks_sync_and_preedit_rejection_falls_back_to_commit_only() {
+        let mut sm = IcSyncMachine::new(true, true);
         let t0 = Instant::now();
 
-        let mut sm_a = IcSyncMachine::default();
-        sm_a.enqueue_response_ops(vec![XimAction::Commit("가".into())], None, true);
-        let _ = sm_a.drain_ready_requests(1, 1, t0);
-        assert!(sm_a.is_waiting_sync());
-
-        let mut sm_b = IcSyncMachine::default();
-        sm_b.enqueue_response_ops(
-            vec![XimAction::Commit("나".into())],
-            Some(key_event_to_xim(&sample_key_press(65))),
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: Some("가".into()),
+                preedit: Some("나".into()),
+            },
+            None,
             true,
-        );
-        let _ = sm_b.drain_ready_requests(1, 1, t0);
-        assert!(sm_b.is_waiting_sync());
-
-        sessions.insert(key_a, sm_a);
-        sessions.insert(key_b, sm_b);
-
-        // Destroy IC A while in-flight; orphaned SyncReply for IC A must not touch IC B.
-        sessions.remove(&key_a);
-        assert!(!sessions.contains_key(&key_a));
-        assert!(sessions.get(&key_b).unwrap().is_waiting_sync());
-
-        // IC B still receives its own SyncReply and flushes ForwardEvent(Space).
-        let b = sessions.get_mut(&key_b).unwrap();
-        assert!(b.clear_sync());
-        let flushed = b.drain_ready_requests(1, 1, t0);
-        assert_eq!(flushed.len(), 1);
-        assert!(matches!(flushed[0], Request::ForwardEvent { .. }));
-    }
-
-    #[test]
-    fn fail_open_timeout_bounds_poll_and_unblocks_after_100ms() {
-        let mut sm = IcSyncMachine::default();
-        let t0 = Instant::now();
-        assert_eq!(sm.remaining_timeout_ms(t0), None);
-        assert!(!sm.is_expired(t0));
-
-        sm.enqueue_response_ops(
-            vec![XimAction::Commit("한".into())],
-            Some(key_event_to_xim(&sample_key_press(36))),
-            true,
+            false,
         );
         let _ = sm.drain_ready_requests(1, 1, t0);
         assert!(sm.is_waiting_sync());
 
-        let t_mid = t0 + Duration::from_millis(35);
-        assert!(!sm.is_expired(t_mid));
-        assert_eq!(sm.remaining_timeout_ms(t_mid), Some(65));
-
-        let t_exp = t0 + SYNC_REPLY_TIMEOUT;
-        assert!(sm.is_expired(t_exp));
-        assert_eq!(sm.remaining_timeout_ms(t_exp), Some(0));
-
-        // Fail-open clears sync and releases queued ForwardEvent.
-        assert!(sm.clear_sync());
-        let reqs = sm.drain_ready_requests(1, 1, t_exp);
-        assert_eq!(reqs.len(), 1);
-        assert!(matches!(reqs[0], Request::ForwardEvent { .. }));
-    }
-
-    #[test]
-    fn clear_all_discards_inbound_outbound_and_sync_state() {
-        let mut sm = IcSyncMachine::default();
-        let t0 = Instant::now();
-        sm.enqueue_response_ops(
-            vec![XimAction::Commit("가".into())],
-            Some(key_event_to_xim(&sample_key_press(65))),
-            true,
-        );
-        let _ = sm.drain_ready_requests(1, 1, t0);
-        sm.push_inbound(sample_key_press(27));
-        assert!(sm.is_waiting_sync());
-
-        sm.clear_all();
+        // Client replies with XIM_ERROR -> immediately unblocks sync wait.
+        assert!(sm.on_xim_error());
         assert!(!sm.is_waiting_sync());
-        assert!(sm.pop_inbound().is_none());
+
+        // Client rejects PreeditStart (return_value == 0) -> commit-only fallback.
+        sm.disable_preedit_callbacks();
+        assert!(!sm.supports_callbacks());
+        // Queued SetPreedit("나") becomes a no-op once callbacks are disabled.
         assert!(sm.drain_ready_requests(1, 1, t0).is_empty());
-    }
 
-    #[test]
-    fn parse_sync_reply_decodes_wire_bytes_and_ignores_other_requests() {
-        let sync_reply_bytes = write_to_vec(Request::SyncReply {
-            input_method_id: 3,
-            input_context_id: 9,
-        });
-        assert_eq!(sync_reply_bytes.len(), 8);
-        assert_eq!(parse_sync_reply(&sync_reply_bytes), Some((3, 9)));
-
-        let sync_bytes = write_to_vec(Request::Sync {
-            input_method_id: 3,
-            input_context_id: 9,
-        });
-        assert_eq!(parse_sync_reply(&sync_bytes), None);
-        assert_eq!(parse_sync_reply(&[]), None);
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: Some("다".into()),
+                preedit: Some("라".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        let reqs = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(reqs[0], Request::Commit { .. }));
     }
 }
