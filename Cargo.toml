@@ -8,6 +8,7 @@ members = [
     "crates/client-sdk",
     "crates/output-cli",
     "crates/frontend-wayland",
+    "crates/frontend-ibus",
 ]
 
 [workspace.package]

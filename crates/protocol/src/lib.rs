@@ -27,6 +27,7 @@ pub enum ProtocolError {
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolKind {
     Wayland,
+    Ibus,
     Gtk,
     Qt,
     Xim,
