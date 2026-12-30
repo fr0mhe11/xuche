@@ -1,0 +1,18 @@
+[package]
+name = "daemon"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "my-ime-daemon"
+path = "src/main.rs"
+
+[dependencies]
+config.workspace = true
+engine.workspace = true
+protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+client-sdk.workspace = true

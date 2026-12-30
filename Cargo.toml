@@ -4,6 +4,9 @@ members = [
     "crates/protocol",
     "crates/config",
     "crates/engine",
+    "crates/daemon",
+    "crates/client-sdk",
+    "crates/output-cli",
 ]
 
 [workspace.package]
@@ -13,8 +16,11 @@ edition = "2021"
 [workspace.dependencies]
 protocol = { path = "crates/protocol" }
 config = { path = "crates/config" }
+engine = { path = "crates/engine" }
+client-sdk = { path = "crates/client-sdk" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bitflags = { version = "2", features = ["serde"] }
 toml = "0.8"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time"] }

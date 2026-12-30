@@ -1,0 +1,12 @@
+[package]
+name = "output-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "my-ime-output-cli"
+path = "src/main.rs"
+
+[dependencies]
+client-sdk.workspace = true
+protocol.workspace = true

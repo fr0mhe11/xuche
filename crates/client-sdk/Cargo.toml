@@ -1,0 +1,8 @@
+[package]
+name = "client-sdk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+protocol.workspace = true
+thiserror.workspace = true

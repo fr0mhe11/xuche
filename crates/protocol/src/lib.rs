@@ -2,6 +2,7 @@
 
 pub mod codec;
 pub mod keysym;
+pub mod paths;
 
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
