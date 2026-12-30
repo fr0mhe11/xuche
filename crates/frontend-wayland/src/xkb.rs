@@ -1,0 +1,335 @@
+//! Wayland keymap loading and XKB keycode -> `(keysym, Modifiers)` translation.
+
+use std::os::fd::OwnedFd;
+
+use protocol::Modifiers;
+use xkbcommon::xkb;
+
+/// Evdev/Wayland keycodes are 8 less than XKB keycodes.
+///
+/// This offset MUST ONLY be applied when querying `xkbcommon`; bypass key
+/// forwarding over Wayland (`context.key` / `virtual_keyboard.key`) MUST use
+/// the original un-offset Wayland keycode.
+pub const WAYLAND_XKB_KEYCODE_OFFSET: u32 = 8;
+
+/// Converts a Wayland/evdev keycode to an XKB keycode (`keycode + 8`).
+pub const fn wayland_to_xkb_keycode(wayland_keycode: u32) -> u32 {
+    wayland_keycode.saturating_add(WAYLAND_XKB_KEYCODE_OFFSET)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranslatedKey {
+    /// Original Wayland keycode (WITHOUT `+ 8`).
+    pub keycode: u32,
+    pub keysym: u32,
+    pub modifiers: Modifiers,
+    pub pressed: bool,
+}
+
+pub struct XkbHandler {
+    context: xkb::Context,
+    state: Option<xkb::State>,
+}
+
+impl XkbHandler {
+    /// Initializes an XKB handler with a default RMLVO keymap fallback until
+    /// the compositor sends a `keymap` event.
+    pub fn new() -> Self {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let state = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "",
+            "",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .map(|keymap| xkb::State::new(&keymap));
+
+        Self { context, state }
+    }
+
+    #[cfg(test)]
+    pub fn from_keymap_str(keymap_str: &str) -> Option<Self> {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            keymap_str.to_string(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )?;
+        let state = xkb::State::new(&keymap);
+        Some(Self {
+            context,
+            state: Some(state),
+        })
+    }
+
+    /// Loads an `XkbV1` keymap from a Wayland compositor `OwnedFd`.
+    pub fn load_keymap_from_fd(&mut self, fd: OwnedFd, size: u32) -> Result<(), String> {
+        if size == 0 {
+            return Err("ignoring zero-sized Wayland keymap".to_string());
+        }
+
+        // SAFETY: `fd` is an open, compositor-supplied read-only keymap fd of
+        // `size` bytes for `KEYMAP_FORMAT_TEXT_V1`; `xkbcommon` maps it with
+        // `MAP_PRIVATE` during compilation and does not retain the mapping.
+        let keymap = unsafe {
+            xkb::Keymap::new_from_fd(
+                &self.context,
+                fd,
+                size as usize,
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+        }
+        .map_err(|err| format!("failed to map keymap fd: {err}"))?
+        .ok_or_else(|| "xkbcommon rejected compositor keymap".to_string())?;
+
+        self.state = Some(xkb::State::new(&keymap));
+        Ok(())
+    }
+
+    /// Updates active XKB modifier masks from a Wayland `modifiers` event.
+    pub fn update_mask(
+        &mut self,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    ) {
+        if let Some(ref mut state) = self.state {
+            state.update_mask(depressed, latched, locked, 0, 0, group);
+        }
+    }
+
+    /// Extracts `protocol::Modifiers` from the current XKB state.
+    pub fn modifiers(&self) -> Modifiers {
+        let Some(ref state) = self.state else {
+            return Modifiers::empty();
+        };
+
+        let mut mods = Modifiers::empty();
+        if state.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE) {
+            mods |= Modifiers::SHIFT;
+        }
+        if state.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE) {
+            mods |= Modifiers::CTRL;
+        }
+        if state.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE) {
+            mods |= Modifiers::ALT;
+        }
+        if state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE) {
+            mods |= Modifiers::SUPER;
+        }
+        if state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE) {
+            mods |= Modifiers::CAPS_LOCK;
+        }
+        mods
+    }
+
+    /// Translates a Wayland key event into `(original_keycode, keysym, Modifiers, pressed)`.
+    pub fn translate_key(&self, wayland_keycode: u32, pressed: bool) -> Option<TranslatedKey> {
+        let state = self.state.as_ref()?;
+        let xkb_keycode = xkb::Keycode::new(wayland_to_xkb_keycode(wayland_keycode));
+        let keysym = state.key_get_one_sym(xkb_keycode).raw();
+        Some(TranslatedKey {
+            keycode: wayland_keycode,
+            keysym,
+            modifiers: self.modifiers(),
+            pressed,
+        })
+    }
+
+    #[cfg(test)]
+    fn mod_bit(&self, mod_name: &str) -> Option<u32> {
+        let state = self.state.as_ref()?;
+        let idx = state.get_keymap().mod_get_index(mod_name);
+        if idx == xkb::MOD_INVALID {
+            None
+        } else {
+            Some(1u32 << idx)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol::keysym;
+
+    use super::*;
+
+    // Minimal self-contained XKB keymap (no reliance on host /usr/share/X11/xkb).
+    const TEST_KEYMAP: &str = r#"
+xkb_keymap {
+    xkb_keycodes "test" {
+        minimum = 8;
+        maximum = 255;
+        <BKSP> = 22;
+        <RTRN> = 36;
+        <AD04> = 27;
+        <AC01> = 38;
+        <AC08> = 45;
+        <SPCE> = 65;
+        <LFSH> = 50;
+        <LCTL> = 37;
+        <LALT> = 64;
+        <RALT> = 108;
+        <LWIN> = 133;
+        <CAPS> = 66;
+        <HNGL> = 130;
+    };
+    xkb_types "test" {
+        virtual_modifiers Alt, Super;
+        type "ONE_LEVEL" {
+            modifiers = none;
+            level_name[Level1] = "Any";
+        };
+        type "ALPHABETIC" {
+            modifiers = Shift + Lock;
+            map[Shift] = Level2;
+            map[Lock] = Level2;
+            level_name[Level1] = "Base";
+            level_name[Level2] = "Caps";
+        };
+    };
+    xkb_compatibility "test" {
+        virtual_modifiers Alt, Super;
+    };
+    xkb_symbols "test" {
+        key <BKSP> { [ BackSpace ] };
+        key <RTRN> { [ Return ] };
+        key <AD04> { type="ALPHABETIC", [ r, R ] };
+        key <AC01> { type="ALPHABETIC", [ a, A ] };
+        key <AC08> { type="ALPHABETIC", [ k, K ] };
+        key <SPCE> { [ space ] };
+        key <LFSH> { [ Shift_L ] };
+        key <LCTL> { [ Control_L ] };
+        key <LALT> { [ Alt_L ] };
+        key <RALT> { [ Alt_R ] };
+        key <LWIN> { [ Super_L ] };
+        key <CAPS> { [ Caps_Lock ] };
+        key <HNGL> { [ Hangul ] };
+
+        modifier_map Shift   { <LFSH> };
+        modifier_map Lock    { <CAPS> };
+        modifier_map Control { <LCTL> };
+        modifier_map Mod1    { <LALT>, <RALT> };
+        modifier_map Mod4    { <LWIN> };
+    };
+};
+"#;
+
+    fn test_handler() -> XkbHandler {
+        XkbHandler::from_keymap_str(TEST_KEYMAP).expect("compile minimal test XKB keymap")
+    }
+
+    #[test]
+    fn wayland_keycode_offset_is_plus_eight() {
+        // Evdev KEY_BACKSPACE = 14 -> XKB <BKSP> = 22
+        assert_eq!(wayland_to_xkb_keycode(14), 22);
+        // Evdev KEY_R = 19 -> XKB <AD04> = 27
+        assert_eq!(wayland_to_xkb_keycode(19), 27);
+        // Evdev KEY_A = 30 -> XKB <AC01> = 38
+        assert_eq!(wayland_to_xkb_keycode(30), 38);
+    }
+
+    #[test]
+    fn translates_basic_letters_and_special_keys_preserving_original_keycode() {
+        let handler = test_handler();
+
+        let r_key = handler.translate_key(19, true).expect("KEY_R");
+        assert_eq!(
+            r_key,
+            TranslatedKey {
+                keycode: 19,
+                keysym: b'r' as u32,
+                modifiers: Modifiers::empty(),
+                pressed: true,
+            }
+        );
+
+        let k_key = handler.translate_key(37, true).expect("KEY_K");
+        assert_eq!(k_key.keycode, 37);
+        assert_eq!(k_key.keysym, b'k' as u32);
+
+        let bksp = handler.translate_key(14, true).expect("KEY_BACKSPACE");
+        assert_eq!(bksp.keycode, 14);
+        assert_eq!(bksp.keysym, keysym::BACKSPACE);
+
+        let ret = handler.translate_key(28, true).expect("KEY_ENTER");
+        assert_eq!(ret.keysym, keysym::RETURN);
+
+        let space = handler.translate_key(57, true).expect("KEY_SPACE");
+        assert_eq!(space.keysym, keysym::SPACE);
+
+        let hangul = handler.translate_key(122, true).expect("KEY_HANGEUL");
+        assert_eq!(hangul.keysym, keysym::HANGUL);
+
+        let alt_r = handler.translate_key(100, true).expect("KEY_RIGHTALT");
+        assert_eq!(alt_r.keysym, keysym::ALT_R);
+    }
+
+    #[test]
+    fn shift_modifier_produces_uppercase_keysym_and_shift_flag() {
+        let mut handler = test_handler();
+        let shift = handler.mod_bit(xkb::MOD_NAME_SHIFT).expect("Shift bit");
+        handler.update_mask(shift, 0, 0, 0);
+
+        let shifted_r = handler.translate_key(19, true).expect("Shift+R");
+        assert_eq!(shifted_r.keycode, 19);
+        assert_eq!(shifted_r.keysym, b'R' as u32);
+        assert_eq!(shifted_r.modifiers, Modifiers::SHIFT);
+
+        let shift_space = handler.translate_key(57, true).expect("Shift+Space");
+        assert_eq!(shift_space.keysym, keysym::SPACE);
+        assert_eq!(shift_space.modifiers, Modifiers::SHIFT);
+    }
+
+    #[test]
+    fn ctrl_alt_super_and_caps_lock_modifier_mapping() {
+        let mut handler = test_handler();
+        let ctrl = handler.mod_bit(xkb::MOD_NAME_CTRL).expect("Ctrl bit");
+        let alt = handler.mod_bit(xkb::MOD_NAME_ALT).expect("Alt bit");
+        let logo = handler.mod_bit(xkb::MOD_NAME_LOGO).expect("Super bit");
+        let caps = handler.mod_bit(xkb::MOD_NAME_CAPS).expect("Caps bit");
+
+        handler.update_mask(ctrl, 0, 0, 0);
+        assert_eq!(handler.modifiers(), Modifiers::CTRL);
+
+        handler.update_mask(ctrl | alt | logo, 0, caps, 0);
+        assert_eq!(
+            handler.modifiers(),
+            Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER | Modifiers::CAPS_LOCK
+        );
+
+        // CapsLock alone yields CAPS_LOCK flag and uppercase keysym for alphabetic keys.
+        handler.update_mask(0, 0, caps, 0);
+        let caps_r = handler.translate_key(19, true).expect("CapsLock+R");
+        assert_eq!(caps_r.modifiers, Modifiers::CAPS_LOCK);
+        assert_eq!(caps_r.keysym, b'R' as u32);
+    }
+
+    #[test]
+    fn release_event_preserves_pressed_false() {
+        let handler = test_handler();
+        let rel = handler.translate_key(30, false).expect("KEY_A release");
+        assert_eq!(rel.keycode, 30);
+        assert_eq!(rel.keysym, b'a' as u32);
+        assert!(!rel.pressed);
+    }
+
+    #[test]
+    fn zero_size_keymap_fd_is_rejected_without_breaking_state() {
+        let mut handler = test_handler();
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let res = handler.load_keymap_from_fd(OwnedFd::from(dev_null), 0);
+        assert!(res.is_err());
+        // Existing XKB state remains intact after rejecting empty keymap.
+        assert_eq!(
+            handler.translate_key(19, true).map(|k| k.keysym),
+            Some(b'r' as u32)
+        );
+    }
+}
