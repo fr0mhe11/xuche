@@ -4,6 +4,7 @@
 
 #include <QCoreApplication>
 #include <QEvent>
+#include <QGuiApplication>
 #include <QInputMethodEvent>
 #include <QInputMethodQueryEvent>
 #include <QKeyEvent>
@@ -43,6 +44,42 @@ uint32_t mapModifiers(Qt::KeyboardModifiers qtMods, quint32 nativeMods) {
     return mods;
 }
 
+QList<QInputMethodEvent::Attribute> buildPreeditAttrs(const QString &preedit) {
+    QList<QInputMethodEvent::Attribute> attrs;
+    if (!preedit.isEmpty()) {
+        const int preeditLen = static_cast<int>(preedit.length());
+        QTextCharFormat fmt;
+        fmt.setUnderlineStyle(QTextCharFormat::SingleUnderline);
+        attrs.append(QInputMethodEvent::Attribute(
+            QInputMethodEvent::TextFormat,
+            0,
+            preeditLen,
+            fmt
+        ));
+        attrs.append(QInputMethodEvent::Attribute(
+            QInputMethodEvent::Cursor,
+            preeditLen,
+            1,
+            QVariant()
+        ));
+    }
+    return attrs;
+}
+
+bool objectAcceptsInputMethod(QObject *target, bool cachedAccepted) {
+    if (target == nullptr) {
+        return false;
+    }
+    QInputMethodQueryEvent query(Qt::ImEnabled | Qt::ImHints);
+    QCoreApplication::sendEvent(target, &query);
+
+    const auto hints = static_cast<Qt::InputMethodHints>(query.value(Qt::ImHints).toInt());
+    if (hints.testFlag(Qt::ImhHiddenText) || hints.testFlag(Qt::ImhSensitiveData)) {
+        return false;
+    }
+    return cachedAccepted || query.value(Qt::ImEnabled).toBool();
+}
+
 } // namespace
 
 MyImeInputContext::MyImeInputContext()
@@ -73,33 +110,34 @@ bool MyImeInputContext::applyResponse(QObject *target, MyImeKeyResponse &resp) {
         current_preedit_ = QString::fromUtf8(resp.preedit);
     }
 
-    // Avoid sending an empty no-op QInputMethodEvent when nothing changed visually.
-    const bool shouldSend = !commitStr.isEmpty() || !current_preedit_.isEmpty() || hadPreedit;
-    if (target != nullptr && shouldSend) {
-        QList<QInputMethodEvent::Attribute> attrs;
-        if (!current_preedit_.isEmpty()) {
-            const int preeditLen = static_cast<int>(current_preedit_.length());
-            QTextCharFormat fmt;
-            fmt.setUnderlineStyle(QTextCharFormat::SingleUnderline);
-            attrs.append(QInputMethodEvent::Attribute(
-                QInputMethodEvent::TextFormat,
-                0,
-                preeditLen,
-                fmt
-            ));
-            attrs.append(QInputMethodEvent::Attribute(
-                QInputMethodEvent::Cursor,
-                preeditLen,
-                1,
-                QVariant()
-            ));
-        }
+    if (target != nullptr) {
+        if (!commitStr.isEmpty() && !current_preedit_.isEmpty()) {
+            // Work around KDE KTextEditor bug (KDE Bug 525233) where combining
+            // commitString and a non-empty preeditString in a single event places
+            // the new preedit before the committed character.
+            QPointer<QObject> guard(target);
+            QInputMethodEvent commitEvent;
+            commitEvent.setCommitString(commitStr);
+            QCoreApplication::sendEvent(guard.data(), &commitEvent);
 
-        QInputMethodEvent imEvent(current_preedit_, attrs);
-        if (!commitStr.isEmpty()) {
-            imEvent.setCommitString(commitStr);
+            if (!guard.isNull()) {
+                QInputMethodEvent preeditEvent(
+                    current_preedit_,
+                    buildPreeditAttrs(current_preedit_)
+                );
+                QCoreApplication::sendEvent(guard.data(), &preeditEvent);
+            }
+        } else if (!commitStr.isEmpty()) {
+            QInputMethodEvent commitEvent;
+            commitEvent.setCommitString(commitStr);
+            QCoreApplication::sendEvent(target, &commitEvent);
+        } else if (!current_preedit_.isEmpty() || hadPreedit) {
+            QInputMethodEvent preeditEvent(
+                current_preedit_,
+                buildPreeditAttrs(current_preedit_)
+            );
+            QCoreApplication::sendEvent(target, &preeditEvent);
         }
-        QCoreApplication::sendEvent(target, &imEvent);
     }
 
     my_ime_key_response_free(&resp);
@@ -110,8 +148,12 @@ void MyImeInputContext::reset() {
     if (client_ == nullptr) {
         return;
     }
+    QObject *target = QGuiApplication::focusObject();
+    if (target == nullptr) {
+        target = focus_object_.data();
+    }
     MyImeKeyResponse resp = my_ime_client_reset(client_);
-    (void)applyResponse(focus_object_.data(), resp);
+    (void)applyResponse(target, resp);
 }
 
 void MyImeInputContext::commit() {
@@ -119,15 +161,19 @@ void MyImeInputContext::commit() {
 }
 
 void MyImeInputContext::update(Qt::InputMethodQueries queries) {
-    if (client_ == nullptr || focus_object_.isNull()) {
+    if (client_ == nullptr || !queries.testFlag(Qt::ImCursorRectangle)) {
         return;
     }
-    if (!queries.testFlag(Qt::ImCursorRectangle)) {
+    QObject *target = QGuiApplication::focusObject();
+    if (target == nullptr) {
+        target = focus_object_.data();
+    }
+    if (target == nullptr) {
         return;
     }
 
     QInputMethodQueryEvent query(Qt::ImCursorRectangle);
-    QCoreApplication::sendEvent(focus_object_.data(), &query);
+    QCoreApplication::sendEvent(target, &query);
     const QRect rect = query.value(Qt::ImCursorRectangle).toRect();
     if (rect.isValid()) {
         my_ime_client_set_cursor_rect(
@@ -141,12 +187,34 @@ void MyImeInputContext::update(Qt::InputMethodQueries queries) {
 }
 
 bool MyImeInputContext::filterEvent(const QEvent *event) {
-    if (event == nullptr || client_ == nullptr || focus_object_.isNull() || !inputMethodAccepted()) {
+    if (event == nullptr || client_ == nullptr) {
         return false;
     }
 
     const QEvent::Type etype = event->type();
     if (etype != QEvent::KeyPress && etype != QEvent::KeyRelease) {
+        return false;
+    }
+
+    // Query live focusObject() so popup-embedded inputs (e.g. QLineEdit inside
+    // QMenu in Konsole) work even when Qt does not invoke setFocusObject().
+    QObject *target = QGuiApplication::focusObject();
+    if (target == nullptr) {
+        target = focus_object_.data();
+    }
+    if (target == nullptr) {
+        return false;
+    }
+
+    QPointer<QObject> targetGuard(target);
+    if (target != focus_object_.data()) {
+        setFocusObject(target);
+        if (targetGuard.isNull()) {
+            return false;
+        }
+    }
+
+    if (!objectAcceptsInputMethod(targetGuard.data(), inputMethodAccepted())) {
         return false;
     }
 
@@ -158,7 +226,7 @@ bool MyImeInputContext::filterEvent(const QEvent *event) {
 
     MyImeKeyResponse resp =
         my_ime_client_key_event(client_, keycode, keysym, modifiers, pressed);
-    return applyResponse(focus_object_.data(), resp);
+    return applyResponse(targetGuard.data(), resp);
 }
 
 void MyImeInputContext::setFocusObject(QObject *object) {
