@@ -103,14 +103,15 @@
 
 ---
 
-## 3. 최소 수정 배치 계획 (High + Medium 7건, 승인 대기)
+## 3. 최소 수정 배치 결과 (High + Medium 7건 + 실전 Wayland 토글 반복 억제 완료)
 
-1. **Batch A — IPC/Daemon/Client-SDK 상태 일관성 (`H3`, `M1`, `M2`):**
-   - `crates/client-sdk/src/input.rs`: 재연결 시 `key_event`의 `preedit: None` → `Some("")` 주입(`H3`), `InputResponse::Error` 재시도 실패 시 `self.conn = None` 정리(`M2`) + 단위 테스트.
-   - `crates/daemon/src/context.rs`: `ModeScope::Global` 동기화 시 `eng.set_mode()` flush 결과 병합 및 `PreeditChanged("")` 브로드캐스트(`M1`) + 단위 테스트.
-2. **Batch B — 프론트엔드 라이프사이클 경계 (`H1`, `H2`, `M3`, `M4`):**
+1. **Batch A — IPC/Daemon/Client-SDK 상태 일관성 (`H3`, `M1`, `M2`) — ✅ 완료:**
+   - `crates/client-sdk/src/input.rs`: 단절 후 재연결(`had_existing_conn`) 시 `key_event`/`focus_out`/`reset`의 `preedit: None` → `Some("")` 주입(`H3`, 냉시동 제외), `InputResponse::Error` 재시도 실패 시 `self.conn = None` 정리(`M2`) + 단위/통합 테스트.
+   - `crates/daemon/src/context.rs`: `ModeScope::Global` 동기화 시 `eng.set_mode()` flush 결과 병합(`commit` 연결, `preedit.or`) 및 `PreeditChanged("")` 브로드캐스트(`M1`) + 단위/통합 테스트.
+2. **Batch B — 프론트엔드 라이프사이클 경계 (`H1`, `H2`, `M3`, `M4`) + Wayland 토글 반복 억제 — ✅ 완료:**
    - `crates/frontend-ibus/src/context.rs`: `FocusOut`의 `content_purpose.store(0)` 제거(`H1`) + 단위 테스트.
-   - `crates/frontend-wayland/src/v1.rs`: `on_activate`에서 이전 `context` 교체 시 `client.focus_out()` 선행 호출(`H2`).
-   - `frontends/qt/input_context.cpp`: `applyResponse` 재진입 `reset()` 가드(`M3`) + `update()`의 `ImEnabled`/`ImHints` 동적 전환 즉시 반영(`M4`).
+   - `crates/frontend-wayland/src/v1.rs`: `on_activate`에서 이전 `context` 교체 시 `prev.destroy()` 직전 `client.focus_out()` 선행 호출(`H2`) + 단위 테스트.
+   - `crates/frontend-wayland/src/main.rs`: `is_toggle_response` + `suppressed_toggle_keycode`로 `Shift+Space` 등 길게 누름 시 `raw_state == 2` 토글 반복 즉시 소비(BackSpace `ㄷ→""`·한글 연타 `ㄱㄱㄱ` 비억제) + 단위 테스트.
+   - `frontends/qt/input_context.cpp`: `applyResponse` 재진입 `reset()` 가드(`M3`) + `update()`의 `ImEnabled | ImHints` 동적 전환 즉시 반영(`M4`).
    - `frontends/gtk/common.h`: `focus_in`에서 비밀번호/PIN 시 `my_ime_client_focus_in` 생략(`M4`).
-3. **검증:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `make -C frontends/gtk`, `cmake --build frontends/qt/build`.
+3. **검증:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --release -p client-sdk-ffi`, `make -B -C frontends/gtk`, `cmake --build frontends/qt/build` 전부 통과.

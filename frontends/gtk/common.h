@@ -172,7 +172,9 @@ static inline void my_ime_gtk_common_finalize(MyImeGtkContext *self) {
 }
 
 static inline void my_ime_gtk_common_focus_in(MyImeGtkContext *self) {
-    my_ime_client_focus_in(self->client);
+    if (!my_ime_gtk_is_sensitive_purpose(GTK_IM_CONTEXT(self))) {
+        my_ime_client_focus_in(self->client);
+    }
     if (self->fallback != NULL) {
         gtk_im_context_focus_in(self->fallback);
     }

@@ -62,13 +62,20 @@ impl V1State {
         client: &mut InputClient,
     ) {
         self.release_keyboard();
-        if let Some(prev) = self.context.take() {
-            prev.destroy();
-        }
-
         self.sensitive_content = false;
         self.last_preedit.clear();
-        let _ = client.focus_in();
+
+        let prev = self.context.take();
+        transition_activate(
+            prev.is_some(),
+            || {
+                if let Some(prev) = prev {
+                    prev.destroy();
+                }
+            },
+            client,
+        );
+
         let keyboard = ctx.grab_keyboard(qh, ());
 
         self.context = Some(ctx);
@@ -217,9 +224,26 @@ impl V1State {
     }
 }
 
+/// Flushes the previous context's daemon composition before destroying it when KWin
+/// sends consecutive `Activate` events without an intervening `Deactivate`.
+fn transition_activate<F: FnOnce()>(had_prev: bool, destroy_prev: F, client: &mut InputClient) {
+    if had_prev {
+        let _ = client.focus_out();
+        destroy_prev();
+    }
+    let _ = client.focus_in();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::paths::input_socket_path;
+    use protocol::{read_ndjson, write_ndjson, InputRequest, InputResponse, ProtocolKind};
+    use std::fs;
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+    use std::thread;
 
     #[test]
     fn sensitive_content_v1_detects_password_and_hidden_text_only() {
@@ -232,5 +256,80 @@ mod tests {
         assert!(is_sensitive_content_v1(0, CONTENT_PURPOSE_PASSWORD));
         assert!(is_sensitive_content_v1(CONTENT_HINT_HIDDEN_TEXT, 0));
         assert!(is_sensitive_content_v1(0xc0, CONTENT_PURPOSE_PASSWORD));
+    }
+
+    #[test]
+    fn consecutive_activate_without_deactivate_flushes_previous_context_before_focus_in() {
+        let dir = std::env::temp_dir().join(format!(
+            "my-ime-wayland-v1-h2-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let listener = UnixListener::bind(input_socket_path(&dir)).expect("bind mock daemon");
+        let (tx, rx) = mpsc::channel::<&'static str>();
+
+        let server = thread::spawn(move || {
+            let (mut writer, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(writer.try_clone().expect("clone"));
+            while let Some(req) = read_ndjson::<_, InputRequest>(&mut reader).expect("read req") {
+                match req {
+                    InputRequest::CreateContext { .. } => {
+                        tx.send("create").expect("send");
+                        write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 })
+                            .expect("write");
+                    }
+                    InputRequest::FocusIn { .. } => {
+                        tx.send("focus_in").expect("send");
+                        write_ndjson(&mut writer, &InputResponse::Ok).expect("write");
+                    }
+                    InputRequest::FocusOut { .. } => {
+                        tx.send("focus_out").expect("send");
+                        write_ndjson(
+                            &mut writer,
+                            &InputResponse::Key(KeyResponse::flush_and_bypass("한".into())),
+                        )
+                        .expect("write");
+                    }
+                    InputRequest::DestroyContext { .. } => {
+                        write_ndjson(&mut writer, &InputResponse::Ok).expect("write");
+                        break;
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let mut client = InputClient::with_socket_dir(&dir, ProtocolKind::Wayland);
+        client.connect().expect("connect");
+
+        // First Activate (no previous context): only FocusIn, never FocusOut or destroy.
+        let mut destroyed = false;
+        transition_activate(false, || destroyed = true, &mut client);
+        assert!(!destroyed);
+
+        // Consecutive Activate without Deactivate: must FocusOut -> destroy prev -> FocusIn.
+        let mut order = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            order.push(ev);
+        }
+        assert_eq!(order, vec!["create", "focus_in"]);
+
+        let mut destroyed_after_focus_out = false;
+        transition_activate(
+            true,
+            || {
+                assert_eq!(rx.recv().expect("focus_out before destroy"), "focus_out");
+                destroyed_after_focus_out = true;
+            },
+            &mut client,
+        );
+        assert!(destroyed_after_focus_out);
+        assert_eq!(rx.recv().expect("focus_in after destroy"), "focus_in");
+
+        drop(client);
+        server.join().expect("server thread");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

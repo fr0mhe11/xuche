@@ -36,7 +36,10 @@ pub struct SharedContextState {
 
 impl SharedContextState {
     pub fn new(path: OwnedObjectPath) -> Self {
-        let client = InputClient::new(ProtocolKind::Ibus);
+        Self::with_client(path, InputClient::new(ProtocolKind::Ibus))
+    }
+
+    fn with_client(path: OwnedObjectPath, client: InputClient) -> Self {
         Self {
             path,
             client: Arc::new(AsyncMutex::new(Some(client))),
@@ -44,6 +47,30 @@ impl SharedContextState {
             effective_post_process: Arc::new(AtomicBool::new(false)),
             content_purpose: Arc::new(AtomicU32::new(0)),
             preedit_visible: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn is_sensitive(&self) -> bool {
+        is_sensitive_purpose(self.content_purpose.load(Ordering::Relaxed))
+    }
+
+    async fn focus_out_client(&self) -> KeyResponse {
+        // Do NOT reset `content_purpose` here: `IBus.InputContext.ContentType` is a
+        // persistent per-context property (GTK3 `im-ibus.so` writes it once per widget
+        // and does not resend on subsequent FocusIn).
+        let mut guard = self.client.lock().await;
+        match guard.take() {
+            Some(mut client) => {
+                let (client, resp) = tokio::task::spawn_blocking(move || {
+                    let resp = client.focus_out();
+                    (client, resp)
+                })
+                .await
+                .map_or_else(|_| (None, KeyResponse::bypass()), |(c, r)| (Some(c), r));
+                *guard = client;
+                resp
+            }
+            None => KeyResponse::bypass(),
         }
     }
 
@@ -187,7 +214,7 @@ impl InputContext {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<bool> {
         // Password (5) and PIN (6) fields MUST always bypass IME processing immediately.
-        if is_sensitive_purpose(self.state.content_purpose.load(Ordering::Relaxed)) {
+        if self.state.is_sensitive() {
             return Ok(false);
         }
 
@@ -243,24 +270,7 @@ impl InputContext {
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        // Reset content purpose so a password widget cannot taint the next widget.
-        self.state.content_purpose.store(0, Ordering::Relaxed);
-
-        let mut guard = self.state.client.lock().await;
-        let resp = match guard.take() {
-            Some(mut client) => {
-                let (client, resp) = tokio::task::spawn_blocking(move || {
-                    let resp = client.focus_out();
-                    (client, resp)
-                })
-                .await
-                .map_or_else(|_| (None, KeyResponse::bypass()), |(c, r)| (Some(c), r));
-                *guard = client;
-                resp
-            }
-            None => KeyResponse::bypass(),
-        };
-
+        let resp = self.state.focus_out_client().await;
         self.emit_flush_signals(&emitter, &resp).await?;
         Ok(())
     }
@@ -423,5 +433,39 @@ impl InputContextService {
     #[zbus(name = "Destroy")]
     async fn destroy(&self, #[zbus(object_server)] object_server: &ObjectServer) {
         self.state.destroy_context(object_server).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn focus_out_preserves_persistent_password_content_purpose() {
+        let path = OwnedObjectPath::try_from("/org/freedesktop/IBus/InputContext_1")
+            .expect("valid object path");
+        let isolated_dir = PathBuf::from(format!(
+            "/tmp/my-ime-ibus-h1-nonexistent-{}",
+            std::process::id()
+        ));
+        let client = InputClient::with_socket_dir(isolated_dir, ProtocolKind::Ibus);
+        let state = SharedContextState::with_client(path, client);
+
+        // GTK3 sets ContentType(PASSWORD=5) once when creating a password GtkEntry.
+        state.content_purpose.store(5, Ordering::Relaxed);
+        assert!(state.is_sensitive());
+
+        // Alt-Tab away (FocusOut) and return to the same widget without another SetContentType.
+        let resp = state.focus_out_client().await;
+        assert_eq!(resp, KeyResponse::bypass());
+        assert!(
+            state.is_sensitive(),
+            "FocusOut must not clear persistent D-Bus ContentType property"
+        );
+
+        // Explicit SetContentType(0) (e.g. Qt shared context switching widgets) clears bypass.
+        state.content_purpose.store(0, Ordering::Relaxed);
+        assert!(!state.is_sensitive());
     }
 }

@@ -190,7 +190,7 @@ bool MyImeInputContext::applyResponse(QObject *target, MyImeKeyResponse &resp) {
             commitEvent.setCommitString(commitStr);
             QCoreApplication::sendEvent(guard.data(), &commitEvent);
 
-            if (!guard.isNull()) {
+            if (!guard.isNull() && !current_preedit_.isEmpty()) {
                 QInputMethodEvent preeditEvent(
                     current_preedit_,
                     buildPreeditAttrs(current_preedit_)
@@ -232,7 +232,7 @@ void MyImeInputContext::commit() {
 }
 
 void MyImeInputContext::update(Qt::InputMethodQueries queries) {
-    if (client_ == nullptr || !queries.testFlag(Qt::ImCursorRectangle)) {
+    if (client_ == nullptr) {
         return;
     }
     QObject *target = QGuiApplication::focusObject();
@@ -240,6 +240,17 @@ void MyImeInputContext::update(Qt::InputMethodQueries queries) {
         target = focus_object_.data();
     }
     if (target == nullptr) {
+        return;
+    }
+
+    if ((queries.testFlag(Qt::ImEnabled) || queries.testFlag(Qt::ImHints)) && has_focus_object_) {
+        if (!objectAcceptsInputMethod(target, inputMethodAccepted())) {
+            setFocusObject(nullptr);
+            return;
+        }
+    }
+
+    if (!queries.testFlag(Qt::ImCursorRectangle)) {
         return;
     }
 
