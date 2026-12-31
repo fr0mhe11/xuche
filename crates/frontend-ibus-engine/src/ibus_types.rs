@@ -205,9 +205,16 @@ pub enum EngineAction {
     HidePreedit,
 }
 
-/// Translates an atomic `KeyResponse` into the exact ordered sequence of IBus Engine signals.
-pub fn plan_engine_actions(resp: &KeyResponse) -> Vec<EngineAction> {
+/// Translates an atomic `KeyResponse` into the exact ordered sequence of IBus
+/// Engine signals along with the updated `preedit_visible` state.
+///
+/// When clearing an active preedit (`Some("")` while `preedit_visible == true`),
+/// emits an empty invisible `UpdatePreeditText` BEFORE `HidePreeditText` so
+/// `BusInputContext` and clients clear their cached preedit text buffer. Skips
+/// redundant clears when `preedit_visible` is already `false`.
+pub fn plan_engine_actions(resp: &KeyResponse, preedit_visible: bool) -> (Vec<EngineAction>, bool) {
     let mut actions = Vec::new();
+    let mut next_visible = preedit_visible;
 
     if let Some(ref commit) = resp.commit {
         if !commit.is_empty() {
@@ -217,7 +224,16 @@ pub fn plan_engine_actions(resp: &KeyResponse) -> Vec<EngineAction> {
 
     if let Some(ref preedit) = resp.preedit {
         if preedit.is_empty() {
-            actions.push(EngineAction::HidePreedit);
+            if preedit_visible {
+                actions.push(EngineAction::UpdatePreedit {
+                    text: String::new(),
+                    cursor_pos: 0,
+                    visible: false,
+                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                });
+                actions.push(EngineAction::HidePreedit);
+            }
+            next_visible = false;
         } else {
             actions.push(EngineAction::UpdatePreedit {
                 cursor_pos: preedit.chars().count() as u32,
@@ -225,24 +241,46 @@ pub fn plan_engine_actions(resp: &KeyResponse) -> Vec<EngineAction> {
                 visible: true,
                 mode: IBUS_ENGINE_PREEDIT_COMMIT,
             });
+            next_visible = true;
         }
     }
 
-    actions
+    (actions, next_visible)
+}
+
+/// Plans signals to clear a stale preedit when the daemon disconnects mid-composition
+/// (Fail-Open) or during `FocusOut`/`Reset`/`Disable` silent resets.
+pub fn plan_fail_open_clear(preedit_visible: bool) -> (Vec<EngineAction>, bool) {
+    if preedit_visible {
+        (
+            vec![
+                EngineAction::UpdatePreedit {
+                    text: String::new(),
+                    cursor_pos: 0,
+                    visible: false,
+                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                },
+                EngineAction::HidePreedit,
+            ],
+            false,
+        )
+    } else {
+        (Vec::new(), false)
+    }
 }
 
 /// Plans signals for `FocusOut` / `Reset` / `Disable` silent resets.
 ///
 /// Because `UpdatePreeditText` uses `IBUS_ENGINE_PREEDIT_COMMIT (1)`, `ibus-daemon`
 /// and the client have already committed the live preedit before notifying the
-/// engine. Re-emitting `CommitText` here would double-commit, so only `HidePreedit`
-/// is emitted when an active preedit was flushed.
-pub fn plan_silent_reset_actions(resp: &KeyResponse) -> Vec<EngineAction> {
-    if resp.preedit.is_some() {
-        vec![EngineAction::HidePreedit]
-    } else {
-        Vec::new()
-    }
+/// engine. Re-emitting `CommitText` here would double-commit, so only an empty
+/// invisible `UpdatePreedit` + `HidePreedit` are emitted whenever a preedit was
+/// visible (including after a Fail-Open disconnect).
+pub fn plan_silent_reset_actions(
+    _resp: &KeyResponse,
+    preedit_visible: bool,
+) -> (Vec<EngineAction>, bool) {
+    plan_fail_open_clear(preedit_visible)
 }
 
 #[cfg(test)]
@@ -379,16 +417,19 @@ mod tests {
             preedit: Some("나".into()),
         };
         assert_eq!(
-            plan_engine_actions(&dokkaebibul),
-            vec![
-                EngineAction::Commit("가".into()),
-                EngineAction::UpdatePreedit {
-                    text: "나".into(),
-                    cursor_pos: 1,
-                    visible: true,
-                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
-                },
-            ]
+            plan_engine_actions(&dokkaebibul, true),
+            (
+                vec![
+                    EngineAction::Commit("가".into()),
+                    EngineAction::UpdatePreedit {
+                        text: "나".into(),
+                        cursor_pos: 1,
+                        visible: true,
+                        mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                    },
+                ],
+                true,
+            )
         );
 
         // Multi-char Korean preedit cursor_pos uses char count (2), not UTF-8 byte length (6).
@@ -398,41 +439,103 @@ mod tests {
             preedit: Some("한글".into()),
         };
         assert_eq!(
-            plan_engine_actions(&multi),
-            vec![EngineAction::UpdatePreedit {
-                text: "한글".into(),
-                cursor_pos: 2,
-                visible: true,
-                mode: 1,
-            }]
+            plan_engine_actions(&multi, false),
+            (
+                vec![EngineAction::UpdatePreedit {
+                    text: "한글".into(),
+                    cursor_pos: 2,
+                    visible: true,
+                    mode: 1,
+                }],
+                true,
+            )
         );
 
-        // Flush + bypass: CommitText then HidePreeditText.
+        // Flush + bypass while visible: CommitText, empty UpdatePreeditText, then HidePreeditText.
         let flush = KeyResponse::flush_and_bypass("한".into());
         assert_eq!(
-            plan_engine_actions(&flush),
-            vec![EngineAction::Commit("한".into()), EngineAction::HidePreedit,]
+            plan_engine_actions(&flush, true),
+            (
+                vec![
+                    EngineAction::Commit("한".into()),
+                    EngineAction::UpdatePreedit {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                        mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                    },
+                    EngineAction::HidePreedit,
+                ],
+                false,
+            )
         );
 
-        // Empty preedit: HidePreeditText.
+        // Empty preedit while visible: empty UpdatePreeditText then HidePreeditText.
         let clear = KeyResponse {
             handled: true,
             commit: None,
             preedit: Some(String::new()),
         };
-        assert_eq!(plan_engine_actions(&clear), vec![EngineAction::HidePreedit]);
+        assert_eq!(
+            plan_engine_actions(&clear, true),
+            (
+                vec![
+                    EngineAction::UpdatePreedit {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                        mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                    },
+                    EngineAction::HidePreedit,
+                ],
+                false,
+            )
+        );
 
-        // Pure bypass: no signals.
-        assert!(plan_engine_actions(&KeyResponse::bypass()).is_empty());
+        // Empty preedit when already hidden: skip redundant signals.
+        assert_eq!(plan_engine_actions(&clear, false), (Vec::new(), false));
+
+        // Pure bypass: no signals, preserves preedit_visible.
+        assert_eq!(
+            plan_engine_actions(&KeyResponse::bypass(), false),
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            plan_engine_actions(&KeyResponse::bypass(), true),
+            (Vec::new(), true)
+        );
     }
 
     #[test]
     fn plan_silent_reset_actions_hides_preedit_without_duplicate_commit() {
         let flush = KeyResponse::flush_and_bypass("한".into());
         assert_eq!(
-            plan_silent_reset_actions(&flush),
-            vec![EngineAction::HidePreedit]
+            plan_silent_reset_actions(&flush, true),
+            (
+                vec![
+                    EngineAction::UpdatePreedit {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                        mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                    },
+                    EngineAction::HidePreedit,
+                ],
+                false,
+            )
         );
-        assert!(plan_silent_reset_actions(&KeyResponse::bypass()).is_empty());
+        assert_eq!(
+            plan_silent_reset_actions(&flush, false),
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            plan_silent_reset_actions(&KeyResponse::bypass(), false),
+            (Vec::new(), false)
+        );
+        // Fail-Open bypass on FocusOut/Reset while preedit was visible still clears stale preedit.
+        assert_eq!(
+            plan_silent_reset_actions(&KeyResponse::bypass(), true),
+            plan_fail_open_clear(true)
+        );
     }
 }

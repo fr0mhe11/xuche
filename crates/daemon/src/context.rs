@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use config::{Config, ModeScope};
 use engine::HangulEngine;
-use protocol::{ContextId, InputMode, InputRequest, InputResponse, OutputEvent};
+use protocol::{ContextId, InputMode, InputRequest, InputResponse, KeyResponse, OutputEvent};
 
 /// Synchronous result of applying an `InputRequest` to `ContextManager`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,15 +115,19 @@ impl ContextManager {
             return HandleResult::response_only(unknown_context(id));
         };
 
+        let mut events = Vec::new();
         if self.config.mode_scope == ModeScope::Global && eng.mode() != self.global_mode {
-            let _ = eng.set_mode(self.global_mode);
+            let sync_flush = eng.set_mode(self.global_mode);
+            if sync_flush.preedit.is_some() {
+                events.push(OutputEvent::PreeditChanged {
+                    text: String::new(),
+                });
+            }
         }
 
         self.focused_id = Some(id);
-        let events = vec![
-            OutputEvent::FocusChanged { active: true },
-            OutputEvent::ModeChanged { mode: eng.mode() },
-        ];
+        events.push(OutputEvent::FocusChanged { active: true });
+        events.push(OutputEvent::ModeChanged { mode: eng.mode() });
         HandleResult {
             response: InputResponse::Ok,
             events,
@@ -203,15 +207,29 @@ impl ContextManager {
         };
 
         // Keep this context aligned with Global mode even if another context toggled it.
-        if self.config.mode_scope == ModeScope::Global && eng.mode() != self.global_mode {
-            let _ = eng.set_mode(self.global_mode);
-        }
+        let sync_flush =
+            if self.config.mode_scope == ModeScope::Global && eng.mode() != self.global_mode {
+                Some(eng.set_mode(self.global_mode))
+            } else {
+                None
+            };
 
         let prev_mode = eng.mode();
-        let key_resp = eng.process_key(keycode, keysym, modifiers, pressed);
+        let mut key_resp = eng.process_key(keycode, keysym, modifiers, pressed);
         let new_mode = eng.mode();
 
         let mut events = Vec::new();
+        let mut emitted_sync_clear = false;
+        if let Some(flush) = sync_flush {
+            if flush.preedit.is_some() {
+                events.push(OutputEvent::PreeditChanged {
+                    text: String::new(),
+                });
+                emitted_sync_clear = true;
+            }
+            key_resp = merge_sync_flush(flush, key_resp);
+        }
+
         if new_mode != prev_mode {
             if self.config.mode_scope == ModeScope::Global {
                 self.global_mode = new_mode;
@@ -219,9 +237,11 @@ impl ContextManager {
             events.push(OutputEvent::ModeChanged { mode: new_mode });
         }
         if let Some(ref preedit) = key_resp.preedit {
-            events.push(OutputEvent::PreeditChanged {
-                text: preedit.clone(),
-            });
+            if !(emitted_sync_clear && preedit.is_empty()) {
+                events.push(OutputEvent::PreeditChanged {
+                    text: preedit.clone(),
+                });
+            }
         }
 
         HandleResult {
@@ -231,8 +251,157 @@ impl ContextManager {
     }
 }
 
+fn merge_sync_flush(sync_flush: KeyResponse, mut key_resp: KeyResponse) -> KeyResponse {
+    key_resp.commit = match (sync_flush.commit, key_resp.commit) {
+        (Some(mut flushed), Some(next)) => {
+            flushed.push_str(&next);
+            Some(flushed)
+        }
+        (flushed, next) => flushed.or(next),
+    };
+    key_resp.preedit = key_resp.preedit.or(sync_flush.preedit);
+    key_resp
+}
+
 fn unknown_context(id: ContextId) -> InputResponse {
     InputResponse::Error {
         message: format!("unknown context id: {id}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{keysym, Modifiers, ProtocolKind};
+
+    fn create_ctx(mgr: &mut ContextManager) -> ContextId {
+        match mgr
+            .handle(InputRequest::CreateContext {
+                protocol: ProtocolKind::Test,
+            })
+            .response
+        {
+            InputResponse::ContextCreated { id } => id,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    fn key(mgr: &mut ContextManager, id: ContextId, sym: u32) -> HandleResult {
+        mgr.handle(InputRequest::KeyEvent {
+            id,
+            keycode: 0,
+            keysym: sym,
+            modifiers: Modifiers::empty(),
+            pressed: true,
+        })
+    }
+
+    #[test]
+    fn global_mode_sync_preserves_commit_and_broadcasts_preedit_clear_on_key_event() {
+        let mut mgr = ContextManager::new(Config {
+            mode_scope: ModeScope::Global,
+            ..Config::default()
+        });
+        let c1 = create_ctx(&mut mgr);
+        let c2 = create_ctx(&mut mgr);
+
+        // ctx 1 enters Hangul and composes "한".
+        assert_eq!(
+            key(&mut mgr, c1, keysym::HANGUL).response,
+            InputResponse::Key(KeyResponse::handled())
+        );
+        for ch in ['g', 'k', 's'] {
+            key(&mut mgr, c1, ch as u32);
+        }
+
+        // ctx 2 toggles Global mode back to Latin before ctx 1 receives FocusOut.
+        assert_eq!(
+            key(&mut mgr, c2, keysym::HANGUL).response,
+            InputResponse::Key(KeyResponse::handled())
+        );
+        assert_eq!(mgr.global_mode(), InputMode::Latin);
+
+        // ctx 1 receives 'a': must preserve flushed "한" commit, clear preedit, and broadcast "".
+        let res = key(&mut mgr, c1, b'a' as u32);
+        assert_eq!(
+            res.response,
+            InputResponse::Key(KeyResponse {
+                handled: false,
+                commit: Some("한".into()),
+                preedit: Some(String::new()),
+            })
+        );
+        assert_eq!(
+            res.events,
+            vec![OutputEvent::PreeditChanged {
+                text: String::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn global_mode_sync_broadcasts_preedit_clear_on_focus_in() {
+        let mut mgr = ContextManager::new(Config {
+            mode_scope: ModeScope::Global,
+            ..Config::default()
+        });
+        let c1 = create_ctx(&mut mgr);
+        let c2 = create_ctx(&mut mgr);
+
+        key(&mut mgr, c1, keysym::HANGUL);
+        for ch in ['g', 'k', 's'] {
+            key(&mut mgr, c1, ch as u32);
+        }
+
+        // ctx 2 toggles Global mode to Latin.
+        key(&mut mgr, c2, keysym::HANGUL);
+
+        // ctx 1 receives FocusIn while its local engine still held "한".
+        let res = mgr.handle(InputRequest::FocusIn { id: c1 });
+        assert_eq!(res.response, InputResponse::Ok);
+        assert_eq!(
+            res.events,
+            vec![
+                OutputEvent::PreeditChanged {
+                    text: String::new()
+                },
+                OutputEvent::FocusChanged { active: true },
+                OutputEvent::ModeChanged {
+                    mode: InputMode::Latin
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_sync_flush_concatenates_commits_and_prefers_key_preedit() {
+        let flush = KeyResponse {
+            handled: false,
+            commit: Some("한".into()),
+            preedit: Some(String::new()),
+        };
+        let next = KeyResponse {
+            handled: true,
+            commit: Some("가".into()),
+            preedit: Some("나".into()),
+        };
+        assert_eq!(
+            merge_sync_flush(flush.clone(), next),
+            KeyResponse {
+                handled: true,
+                commit: Some("한가".into()),
+                preedit: Some("나".into()),
+            }
+        );
+
+        let bypass = KeyResponse::bypass();
+        assert_eq!(
+            merge_sync_flush(flush, bypass),
+            KeyResponse {
+                handled: false,
+                commit: Some("한".into()),
+                preedit: Some(String::new()),
+            }
+        );
     }
 }

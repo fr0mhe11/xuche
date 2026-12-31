@@ -4,7 +4,7 @@
 //! - `org.freedesktop.IBus.Engine` (key/focus/preedit/cursor methods + signals)
 //! - `org.freedesktop.IBus.Service` (`Destroy` lifecycle method)
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use client_sdk::InputClient;
@@ -16,7 +16,7 @@ use zbus::{interface, ObjectServer};
 
 use crate::ibus_types::{
     build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_engine_actions,
-    plan_silent_reset_actions, EngineAction,
+    plan_fail_open_clear, plan_silent_reset_actions, EngineAction,
 };
 use crate::log::{log_info, log_warn};
 
@@ -29,6 +29,8 @@ pub struct SharedEngineState {
     client: Arc<AsyncMutex<Option<InputClient>>>,
     /// Tracks `IBusInputPurpose` from `SetContentType` to bypass PASSWORD(5)/PIN(6) fields.
     content_purpose: Arc<AtomicU32>,
+    /// Tracks whether a non-empty preedit is currently displayed on the client.
+    preedit_visible: Arc<AtomicBool>,
 }
 
 impl SharedEngineState {
@@ -37,6 +39,7 @@ impl SharedEngineState {
             path,
             client: Arc::new(AsyncMutex::new(Some(InputClient::new(ProtocolKind::Ibus)))),
             content_purpose: Arc::new(AtomicU32::new(0)),
+            preedit_visible: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -86,7 +89,7 @@ impl IBusEngine {
                     visible,
                     mode,
                 } => {
-                    let val = build_ibus_text(&text, true).map_err(|err| {
+                    let val = build_ibus_text(&text, visible).map_err(|err| {
                         zbus::fdo::Error::Failed(format!(
                             "failed to encode UpdatePreeditText: {err}"
                         ))
@@ -105,8 +108,33 @@ impl IBusEngine {
         &self,
         emitter: &SignalEmitter<'_>,
         resp: &KeyResponse,
+        daemon_disconnected: bool,
     ) -> zbus::fdo::Result<()> {
-        self.emit_actions(emitter, plan_engine_actions(resp)).await
+        let was_visible = self.state.preedit_visible.load(Ordering::Relaxed);
+        let (actions, next_visible) = if daemon_disconnected {
+            plan_fail_open_clear(was_visible)
+        } else {
+            plan_engine_actions(resp, was_visible)
+        };
+        self.emit_actions(emitter, actions).await?;
+        self.state
+            .preedit_visible
+            .store(next_visible, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn emit_silent_reset_signals(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        resp: &KeyResponse,
+    ) -> zbus::fdo::Result<()> {
+        let was_visible = self.state.preedit_visible.load(Ordering::Relaxed);
+        let (actions, next_visible) = plan_silent_reset_actions(resp, was_visible);
+        self.emit_actions(emitter, actions).await?;
+        self.state
+            .preedit_visible
+            .store(next_visible, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn silent_reset(&self, emitter: &SignalEmitter<'_>) -> zbus::fdo::Result<()> {
@@ -125,8 +153,7 @@ impl IBusEngine {
             None => KeyResponse::bypass(),
         };
 
-        self.emit_actions(emitter, plan_silent_reset_actions(&resp))
-            .await
+        self.emit_silent_reset_signals(emitter, &resp).await
     }
 }
 
@@ -149,28 +176,30 @@ impl IBusEngine {
 
         // Hold async lock across IPC + signal emission to guarantee FIFO signal order.
         let mut guard = self.state.client.lock().await;
-        let resp = match guard.take() {
+        let (resp, daemon_disconnected) = match guard.take() {
             Some(mut client) => {
-                let (client, resp) = tokio::task::spawn_blocking(move || {
+                let (client, resp, disconnected) = tokio::task::spawn_blocking(move || {
                     let resp = client.key_event(keycode, keyval, modifiers, pressed);
-                    (client, resp)
+                    let disconnected = !client.is_connected();
+                    (client, resp, disconnected)
                 })
                 .await
                 .map_or_else(
                     |err| {
                         log_warn!("ProcessKeyEvent task error: {err}");
-                        (None, KeyResponse::bypass())
+                        (None, KeyResponse::bypass(), true)
                     },
-                    |(c, r)| (Some(c), r),
+                    |(c, r, d)| (Some(c), r, d),
                 );
                 *guard = client;
-                resp
+                (resp, disconnected)
             }
-            None => KeyResponse::bypass(),
+            None => (KeyResponse::bypass(), true),
         };
 
         // Emit CommitText / UpdatePreeditText / HidePreeditText BEFORE returning `handled`.
-        self.emit_response_signals(&emitter, &resp).await?;
+        self.emit_response_signals(&emitter, &resp, daemon_disconnected)
+            .await?;
         Ok(resp.handled)
     }
 
@@ -212,8 +241,7 @@ impl IBusEngine {
             None => KeyResponse::bypass(),
         };
 
-        self.emit_actions(&emitter, plan_silent_reset_actions(&resp))
-            .await
+        self.emit_silent_reset_signals(&emitter, &resp).await
     }
 
     #[zbus(name = "Reset")]

@@ -142,9 +142,16 @@ pub enum ContextSignal {
 }
 
 /// Translates an atomic `KeyResponse` into the exact ordered sequence of IBus
-/// D-Bus signals to emit prior to returning `handled`.
-pub fn plan_signals(resp: &KeyResponse) -> Vec<ContextSignal> {
+/// D-Bus signals to emit prior to returning `handled`, along with the updated
+/// `preedit_visible` state.
+///
+/// When clearing an active preedit (`Some("")` while `preedit_visible == true`),
+/// emits an empty invisible `UpdatePreedit` BEFORE `HidePreedit` so Qt/GTK IBus
+/// clients clear their cached preedit string buffer. Skips redundant clears when
+/// `preedit_visible` is already `false`.
+pub fn plan_signals(resp: &KeyResponse, preedit_visible: bool) -> (Vec<ContextSignal>, bool) {
     let mut signals = Vec::new();
+    let mut next_visible = preedit_visible;
 
     if let Some(ref commit) = resp.commit {
         if !commit.is_empty() {
@@ -154,34 +161,67 @@ pub fn plan_signals(resp: &KeyResponse) -> Vec<ContextSignal> {
 
     if let Some(ref preedit) = resp.preedit {
         if preedit.is_empty() {
-            signals.push(ContextSignal::HidePreedit);
+            if preedit_visible {
+                signals.push(ContextSignal::UpdatePreedit {
+                    text: String::new(),
+                    cursor_pos: 0,
+                    visible: false,
+                });
+                signals.push(ContextSignal::HidePreedit);
+            }
+            next_visible = false;
         } else {
             signals.push(ContextSignal::UpdatePreedit {
                 cursor_pos: preedit.chars().count() as u32,
                 text: preedit.clone(),
                 visible: true,
             });
+            next_visible = true;
         }
     }
 
-    signals
+    (signals, next_visible)
+}
+
+/// Plans signals to clear a stale preedit when the daemon disconnects mid-composition
+/// (Fail-Open), avoiding ghost underlines without disturbing normal modifier bypasses.
+pub fn plan_fail_open_clear(preedit_visible: bool) -> (Vec<ContextSignal>, bool) {
+    if preedit_visible {
+        (
+            vec![
+                ContextSignal::UpdatePreedit {
+                    text: String::new(),
+                    cursor_pos: 0,
+                    visible: false,
+                },
+                ContextSignal::HidePreedit,
+            ],
+            false,
+        )
+    } else {
+        (Vec::new(), false)
+    }
 }
 
 /// Plans D-Bus signals for `FocusOut` / `Reset` flush responses.
 ///
 /// When `client_commit_preedit` is enabled (GTK3 `im-ibus.so`), the client
 /// already auto-commits the preedit locally because we send `IBUS_PREEDIT_COMMIT`.
-/// Emitting `CommitText` again here would double-commit, so only `HidePreedit`
-/// is emitted when an active preedit was flushed.
-pub fn plan_flush_signals(resp: &KeyResponse, client_commit_preedit: bool) -> Vec<ContextSignal> {
+/// Emitting `CommitText` again here would double-commit, so only an empty
+/// invisible `UpdatePreedit` + `HidePreedit` are emitted when a preedit was visible.
+/// If `preedit_visible` is still `true` even after a Fail-Open `bypass()`, clears
+/// the stale preedit unconditionally so focus loss/reset never leaves ghosts.
+pub fn plan_flush_signals(
+    resp: &KeyResponse,
+    client_commit_preedit: bool,
+    preedit_visible: bool,
+) -> (Vec<ContextSignal>, bool) {
     if client_commit_preedit {
-        if resp.preedit.is_some() {
-            vec![ContextSignal::HidePreedit]
-        } else {
-            Vec::new()
-        }
+        plan_fail_open_clear(preedit_visible)
+    } else if resp.preedit.is_none() && resp.commit.is_none() && preedit_visible {
+        plan_fail_open_clear(true)
     } else {
-        plan_signals(resp)
+        plan_signals(resp, preedit_visible)
     }
 }
 
@@ -291,15 +331,18 @@ mod tests {
             preedit: Some("가".into()),
         };
         assert_eq!(
-            plan_signals(&dokkaebibul),
-            vec![
-                ContextSignal::Commit("달".into()),
-                ContextSignal::UpdatePreedit {
-                    text: "가".into(),
-                    cursor_pos: 1,
-                    visible: true,
-                },
-            ]
+            plan_signals(&dokkaebibul, true),
+            (
+                vec![
+                    ContextSignal::Commit("달".into()),
+                    ContextSignal::UpdatePreedit {
+                        text: "가".into(),
+                        cursor_pos: 1,
+                        visible: true,
+                    },
+                ],
+                true,
+            )
         );
 
         // Multi-character preedit uses Unicode char count (2), not UTF-8 bytes (6).
@@ -309,34 +352,62 @@ mod tests {
             preedit: Some("한글".into()),
         };
         assert_eq!(
-            plan_signals(&multi),
-            vec![ContextSignal::UpdatePreedit {
-                text: "한글".into(),
-                cursor_pos: 2,
-                visible: true,
-            }]
+            plan_signals(&multi, false),
+            (
+                vec![ContextSignal::UpdatePreedit {
+                    text: "한글".into(),
+                    cursor_pos: 2,
+                    visible: true,
+                }],
+                true,
+            )
         );
 
-        // Flush + bypass (e.g. Ctrl+C or Return): CommitText then HidePreeditText.
+        // Flush + bypass while preedit visible: CommitText, empty UpdatePreedit, then HidePreeditText.
         let flush = KeyResponse::flush_and_bypass("한".into());
         assert_eq!(
-            plan_signals(&flush),
-            vec![
-                ContextSignal::Commit("한".into()),
-                ContextSignal::HidePreedit,
-            ]
+            plan_signals(&flush, true),
+            (
+                vec![
+                    ContextSignal::Commit("한".into()),
+                    ContextSignal::UpdatePreedit {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                    },
+                    ContextSignal::HidePreedit,
+                ],
+                false,
+            )
         );
 
-        // Empty preedit clear (e.g. BackSpace emptying composition): HidePreeditText only.
+        // Empty preedit clear while visible: empty UpdatePreedit then HidePreeditText.
         let clear = KeyResponse {
             handled: true,
             commit: None,
             preedit: Some(String::new()),
         };
-        assert_eq!(plan_signals(&clear), vec![ContextSignal::HidePreedit]);
+        assert_eq!(
+            plan_signals(&clear, true),
+            (
+                vec![
+                    ContextSignal::UpdatePreedit {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                    },
+                    ContextSignal::HidePreedit,
+                ],
+                false,
+            )
+        );
 
-        // Pure bypass: no signals.
-        assert!(plan_signals(&KeyResponse::bypass()).is_empty());
+        // Empty preedit clear when already hidden: skip redundant signals.
+        assert_eq!(plan_signals(&clear, false), (Vec::new(), false));
+
+        // Pure bypass: no signals, preserves preedit_visible.
+        assert_eq!(plan_signals(&KeyResponse::bypass(), false), (Vec::new(), false));
+        assert_eq!(plan_signals(&KeyResponse::bypass(), true), (Vec::new(), true));
     }
 
     #[test]
@@ -351,15 +422,56 @@ mod tests {
     #[test]
     fn plan_flush_signals_suppresses_commit_when_client_commit_preedit_enabled() {
         let flush = KeyResponse::flush_and_bypass("한".into());
-        // With ClientCommitPreedit=true, client already committed preedit; hide only.
-        assert_eq!(plan_flush_signals(&flush, true), vec![ContextSignal::HidePreedit]);
-        // With ClientCommitPreedit=false, server commits and hides.
+        // With ClientCommitPreedit=true & visible: empty UpdatePreedit + HidePreedit only.
         assert_eq!(
-            plan_flush_signals(&flush, false),
-            vec![ContextSignal::Commit("한".into()), ContextSignal::HidePreedit]
+            plan_flush_signals(&flush, true, true),
+            (
+                vec![
+                    ContextSignal::UpdatePreedit {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                    },
+                    ContextSignal::HidePreedit,
+                ],
+                false,
+            )
         );
-        // Empty bypass emits nothing in both modes.
-        assert!(plan_flush_signals(&KeyResponse::bypass(), true).is_empty());
-        assert!(plan_flush_signals(&KeyResponse::bypass(), false).is_empty());
+        // With ClientCommitPreedit=true & already hidden: no redundant signals.
+        assert_eq!(plan_flush_signals(&flush, true, false), (Vec::new(), false));
+        // With ClientCommitPreedit=false & visible: Commit + empty UpdatePreedit + HidePreedit.
+        assert_eq!(
+            plan_flush_signals(&flush, false, true),
+            (
+                vec![
+                    ContextSignal::Commit("한".into()),
+                    ContextSignal::UpdatePreedit {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                    },
+                    ContextSignal::HidePreedit,
+                ],
+                false,
+            )
+        );
+        // Empty bypass when already hidden emits nothing in both modes.
+        assert_eq!(
+            plan_flush_signals(&KeyResponse::bypass(), true, false),
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            plan_flush_signals(&KeyResponse::bypass(), false, false),
+            (Vec::new(), false)
+        );
+        // Fail-Open bypass on FocusOut/Reset while preedit was visible still clears stale preedit.
+        assert_eq!(
+            plan_flush_signals(&KeyResponse::bypass(), true, true),
+            plan_fail_open_clear(true)
+        );
+        assert_eq!(
+            plan_flush_signals(&KeyResponse::bypass(), false, true),
+            plan_fail_open_clear(true)
+        );
     }
 }

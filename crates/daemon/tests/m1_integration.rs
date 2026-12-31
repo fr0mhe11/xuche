@@ -439,3 +439,116 @@ async fn key_event_roundtrip_latency_under_1ms() {
 
     running.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_restart_transparent_reconnect_clears_preedit() {
+    let dir = TempSocketDir::new("h3-restart");
+    let socket_dir = dir.path().to_path_buf();
+
+    let daemon1 = start_server(&socket_dir, Config::default()).expect("start daemon 1");
+    let client = tokio::task::spawn_blocking({
+        let socket_dir = socket_dir.clone();
+        move || {
+            let mut client = InputClient::with_socket_dir(&socket_dir, ProtocolKind::Test);
+            assert!(client.focus_in());
+            assert_eq!(
+                press_key(&mut client, keysym::HANGUL, Modifiers::empty()),
+                KeyResponse::handled()
+            );
+            let (_, preedit) = type_hangul(&mut client, "gks");
+            assert_eq!(preedit, "한");
+            assert!(client.is_connected());
+            client
+        }
+    })
+    .await
+    .expect("compose on daemon 1");
+
+    // Restart daemon between keystrokes while client still holds the old socket.
+    daemon1.shutdown().await;
+    let daemon2 = start_server(&socket_dir, Config::default()).expect("start daemon 2");
+
+    tokio::task::spawn_blocking(move || {
+        let mut client = client;
+        let resp = press_key(&mut client, b'a' as u32, Modifiers::empty());
+        assert!(client.is_connected());
+        assert_eq!(
+            resp,
+            KeyResponse {
+                handled: false,
+                commit: None,
+                preedit: Some(String::new()),
+            }
+        );
+    })
+    .await
+    .expect("reconnect on daemon 2");
+
+    daemon2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_mode_sync_broadcasts_preedit_clear_and_preserves_commit() {
+    let dir = TempSocketDir::new("m1-global-sync");
+    let cfg = Config {
+        mode_scope: ModeScope::Global,
+        ..Config::default()
+    };
+    let running = start_server(dir.path(), cfg).expect("start daemon");
+    let socket_dir = dir.path().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mut sub = OutputSubscriber::connect_in_dir(&socket_dir).expect("connect subscriber");
+        let mut c1 = InputClient::with_socket_dir(&socket_dir, ProtocolKind::Test);
+        let mut c2 = InputClient::with_socket_dir(&socket_dir, ProtocolKind::Test);
+        c1.connect().expect("connect c1");
+        c2.connect().expect("connect c2");
+        wait_subscriber_ready(&mut c1, &mut sub);
+
+        assert!(c1.focus_in());
+        assert_eq!(
+            press_key(&mut c1, keysym::HANGUL, Modifiers::empty()),
+            KeyResponse::handled()
+        );
+        let (_, p1) = type_hangul(&mut c1, "gks");
+        assert_eq!(p1, "한");
+
+        // c2 toggles Global mode back to Latin without c1 losing focus first.
+        assert_eq!(
+            press_key(&mut c2, keysym::HANGUL, Modifiers::empty()),
+            KeyResponse::handled()
+        );
+
+        // Next key on c1 must commit "한", clear preedit, and broadcast PreeditChanged("").
+        let resp = press_key(&mut c1, b'a' as u32, Modifiers::empty());
+        assert_eq!(
+            resp,
+            KeyResponse {
+                handled: false,
+                commit: Some("한".into()),
+                preedit: Some(String::new()),
+            }
+        );
+
+        // Drain events until PreeditChanged("") appears after PreeditChanged("한").
+        let mut saw_han = false;
+        let mut saw_clear = false;
+        for _ in 0..16 {
+            match sub.next_event().expect("read event") {
+                Some(OutputEvent::PreeditChanged { text }) if text == "한" => saw_han = true,
+                Some(OutputEvent::PreeditChanged { text }) if saw_han && text.is_empty() => {
+                    saw_clear = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(saw_han, "expected PreeditChanged(\"한\")");
+        assert!(saw_clear, "expected PreeditChanged(\"\") after global mode sync");
+    })
+    .await
+    .expect("global sync test");
+
+    running.shutdown().await;
+}

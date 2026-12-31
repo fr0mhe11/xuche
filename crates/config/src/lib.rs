@@ -74,7 +74,7 @@ const fn self_modifier_for_keysym(sym: u32) -> Option<Modifiers> {
     match sym {
         keysym::SHIFT_L | keysym::SHIFT_R => Some(Modifiers::SHIFT),
         keysym::CONTROL_L | keysym::CONTROL_R => Some(Modifiers::CTRL),
-        keysym::ALT_L | keysym::ALT_R => Some(Modifiers::ALT),
+        keysym::ALT_L | keysym::ALT_R | keysym::ISO_LEVEL3_SHIFT => Some(Modifiers::ALT),
         keysym::SUPER_L | keysym::SUPER_R => Some(Modifiers::SUPER),
         _ => None,
     }
@@ -86,6 +86,7 @@ fn parse_named_keysym(token: &str) -> Option<u32> {
         "hangul_hanja" => Some(keysym::HANGUL_HANJA),
         "alt_r" => Some(keysym::ALT_R),
         "alt_l" => Some(keysym::ALT_L),
+        "iso_level3_shift" | "altgr" => Some(keysym::ISO_LEVEL3_SHIFT),
         "shift_l" => Some(keysym::SHIFT_L),
         "shift_r" => Some(keysym::SHIFT_R),
         "control_l" | "ctrl_l" => Some(keysym::CONTROL_L),
@@ -120,6 +121,7 @@ fn format_keysym(sym: u32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         keysym::HANGUL_HANJA => f.write_str("Hangul_Hanja"),
         keysym::ALT_R => f.write_str("Alt_R"),
         keysym::ALT_L => f.write_str("Alt_L"),
+        keysym::ISO_LEVEL3_SHIFT => f.write_str("ISO_Level3_Shift"),
         keysym::SHIFT_L => f.write_str("Shift_L"),
         keysym::SHIFT_R => f.write_str("Shift_R"),
         keysym::CONTROL_L => f.write_str("Control_L"),
@@ -213,6 +215,10 @@ pub struct Config {
     pub mode_scope: ModeScope,
     pub initial_mode: InputMode,
     pub toggle_keys: Vec<KeyBinding>,
+    /// When `true`, modifier-only toggle keys (e.g. `Alt_R`, `ISO_Level3_Shift`)
+    /// toggle on solo Release instead of Press so shortcuts like `Alt_R+Tab`
+    /// and `Alt_R+F4` never conflict with Hangul/Latin switching.
+    pub toggle_modifier_on_release: bool,
 }
 
 impl Default for Config {
@@ -222,6 +228,7 @@ impl Default for Config {
             mode_scope: ModeScope::Global,
             initial_mode: InputMode::Latin,
             toggle_keys: default_toggle_keys(),
+            toggle_modifier_on_release: false,
         }
     }
 }
@@ -276,6 +283,7 @@ mod tests {
         assert_eq!(cfg.layout, HangulLayout::Dubeolsik);
         assert_eq!(cfg.mode_scope, ModeScope::Global);
         assert_eq!(cfg.initial_mode, InputMode::Latin);
+        assert!(!cfg.toggle_modifier_on_release);
         assert_eq!(cfg.toggle_keys.len(), 3);
         assert!(cfg.is_toggle_key(keysym::HANGUL, Modifiers::empty()));
         assert!(cfg.is_toggle_key(keysym::ALT_R, Modifiers::empty()));
@@ -334,5 +342,23 @@ toggle_keys = ["Hangul", "Ctrl+Space", "0xffea"]
         let cfg = Config::load_or_default("/tmp/my-ime-nonexistent-config-test-file.toml")
             .expect("missing file should fall back to default");
         assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn iso_level3_shift_and_toggle_modifier_on_release_parse_and_roundtrip() {
+        let raw = r#"
+toggle_keys = ["Hangul", "ISO_Level3_Shift", "AltGr"]
+toggle_modifier_on_release = true
+"#;
+        let cfg = Config::from_toml_str(raw).expect("parse iso_level3_shift toml");
+        assert!(cfg.toggle_modifier_on_release);
+        assert!(cfg.is_toggle_key(keysym::ISO_LEVEL3_SHIFT, Modifiers::empty()));
+        assert!(cfg.is_toggle_key(keysym::ISO_LEVEL3_SHIFT, Modifiers::ALT));
+        assert_eq!(cfg.toggle_keys[1].to_string(), "ISO_Level3_Shift");
+        assert_eq!(cfg.toggle_keys[2].to_string(), "ISO_Level3_Shift");
+
+        let serialized = cfg.to_toml_string().expect("serialize");
+        let parsed = Config::from_toml_str(&serialized).expect("re-parse");
+        assert_eq!(parsed, cfg);
     }
 }

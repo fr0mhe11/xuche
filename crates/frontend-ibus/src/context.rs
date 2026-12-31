@@ -11,8 +11,8 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, ObjectServer};
 
 use crate::ibus_types::{
-    build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_flush_signals, plan_signals,
-    ContextSignal, IBUS_PREEDIT_COMMIT,
+    build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_fail_open_clear,
+    plan_flush_signals, plan_signals, ContextSignal, IBUS_PREEDIT_COMMIT,
 };
 use crate::log::{log_info, log_warn};
 
@@ -30,6 +30,8 @@ pub struct SharedContextState {
     effective_post_process: Arc<AtomicBool>,
     /// Tracks `IBusInputPurpose` from `SetContentType`/`ContentType` to bypass PASSWORD(5)/PIN(6).
     content_purpose: Arc<AtomicU32>,
+    /// Tracks whether a non-empty preedit is currently displayed on the client.
+    preedit_visible: Arc<AtomicBool>,
 }
 
 impl SharedContextState {
@@ -41,6 +43,7 @@ impl SharedContextState {
             client_commit_preedit: Arc::new(AtomicBool::new(false)),
             effective_post_process: Arc::new(AtomicBool::new(false)),
             content_purpose: Arc::new(AtomicU32::new(0)),
+            preedit_visible: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -91,7 +94,7 @@ impl InputContext {
                     cursor_pos,
                     visible,
                 } => {
-                    let val = build_ibus_text(&text, true).map_err(|err| {
+                    let val = build_ibus_text(&text, visible).map_err(|err| {
                         zbus::fdo::Error::Failed(format!(
                             "failed to encode UpdatePreeditText: {err}"
                         ))
@@ -121,8 +124,19 @@ impl InputContext {
         &self,
         emitter: &SignalEmitter<'_>,
         resp: &KeyResponse,
+        daemon_disconnected: bool,
     ) -> zbus::fdo::Result<()> {
-        self.emit_signals(emitter, plan_signals(resp)).await
+        let was_visible = self.state.preedit_visible.load(Ordering::Relaxed);
+        let (signals, next_visible) = if daemon_disconnected {
+            plan_fail_open_clear(was_visible)
+        } else {
+            plan_signals(resp, was_visible)
+        };
+        self.emit_signals(emitter, signals).await?;
+        self.state
+            .preedit_visible
+            .store(next_visible, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn emit_flush_signals(
@@ -131,8 +145,13 @@ impl InputContext {
         resp: &KeyResponse,
     ) -> zbus::fdo::Result<()> {
         let client_commit = self.state.client_commit_preedit.load(Ordering::Relaxed);
-        self.emit_signals(emitter, plan_flush_signals(resp, client_commit))
-            .await
+        let was_visible = self.state.preedit_visible.load(Ordering::Relaxed);
+        let (signals, next_visible) = plan_flush_signals(resp, client_commit, was_visible);
+        self.emit_signals(emitter, signals).await?;
+        self.state
+            .preedit_visible
+            .store(next_visible, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn update_content_purpose(&self, purpose: u32, emitter: &SignalEmitter<'_>) {
@@ -177,28 +196,30 @@ impl InputContext {
         // Hold the async lock across the IPC roundtrip + signal emission so
         // concurrent async key events from GTK3 never reorder signals.
         let mut guard = self.state.client.lock().await;
-        let resp = match guard.take() {
+        let (resp, daemon_disconnected) = match guard.take() {
             Some(mut client) => {
-                let (client, resp) = tokio::task::spawn_blocking(move || {
+                let (client, resp, disconnected) = tokio::task::spawn_blocking(move || {
                     let resp = client.key_event(keycode, keyval, modifiers, pressed);
-                    (client, resp)
+                    let disconnected = !client.is_connected();
+                    (client, resp, disconnected)
                 })
                 .await
                 .map_or_else(
                     |err| {
                         log_warn!("ProcessKeyEvent task error: {err}");
-                        (None, KeyResponse::bypass())
+                        (None, KeyResponse::bypass(), true)
                     },
-                    |(c, r)| (Some(c), r),
+                    |(c, r, d)| (Some(c), r, d),
                 );
                 *guard = client;
-                resp
+                (resp, disconnected)
             }
-            None => KeyResponse::bypass(),
+            None => (KeyResponse::bypass(), true),
         };
 
         // Signals MUST be emitted in order BEFORE ProcessKeyEvent returns `bool`.
-        self.emit_response_signals(&emitter, &resp).await?;
+        self.emit_response_signals(&emitter, &resp, daemon_disconnected)
+            .await?;
         Ok(resp.handled)
     }
 

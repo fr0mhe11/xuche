@@ -175,6 +175,26 @@ pub unsafe extern "C" fn my_ime_client_free(client: *mut MyImeClient) {
     }));
 }
 
+/// Returns `true` if `client` currently holds an active connection to the daemon.
+/// Returns `false` on `NULL`, disconnect, or panic.
+///
+/// # Safety
+/// If `client` is non-NULL, it must point to a valid, live `MyImeClient` with
+/// no concurrent mutable access for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn my_ime_client_is_connected(client: *const MyImeClient) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if client.is_null() {
+            return false;
+        }
+        // SAFETY: Caller guarantees `client` is a valid, live `MyImeClient` pointer
+        // with no concurrent mutable access for this call.
+        let handle = unsafe { &*client };
+        handle.inner.is_connected()
+    }))
+    .unwrap_or(false)
+}
+
 /// Notifies the daemon that the input context gained focus. `NULL` is a no-op.
 ///
 /// # Safety
@@ -368,5 +388,78 @@ mod tests {
         // SAFETY: `ptr` was just allocated by `string_to_c_ptr` via `CString::into_raw`.
         let recovered = unsafe { CString::from_raw(ptr) };
         assert_eq!(recovered.to_str().ok(), Some("가나"));
+    }
+
+    #[test]
+    fn is_connected_tracks_null_disconnected_connected_and_fail_open() {
+        use std::io::BufReader;
+        use std::os::unix::net::UnixListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use protocol::{read_ndjson, write_ndjson, InputRequest, InputResponse};
+
+        // 1. NULL pointer returns false safely.
+        assert!(!unsafe { my_ime_client_is_connected(ptr::null()) });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "my-ime-ffi-conn-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp socket dir");
+        let dir_cstr = CString::new(dir.as_os_str().as_bytes()).expect("dir cstr");
+
+        // 2. Fresh client with no daemon listening is disconnected.
+        let client = unsafe {
+            my_ime_client_new_with_socket_dir(MY_IME_PROTOCOL_GTK, dir_cstr.as_ptr())
+        };
+        assert!(!client.is_null());
+        assert!(!unsafe { my_ime_client_is_connected(client) });
+
+        // 3. Spin up a minimal mock daemon answering CreateContext + FocusIn, then dropping on KeyEvent.
+        let sock_path = dir.join("input.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock input.sock");
+        let sock_path_for_server = sock_path.clone();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(listener);
+                let _ = std::fs::remove_file(&sock_path_for_server);
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut writer = stream;
+                while let Ok(Some(req)) = read_ndjson::<_, InputRequest>(&mut reader) {
+                    match req {
+                        InputRequest::CreateContext { .. } => {
+                            let _ = write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 });
+                        }
+                        InputRequest::FocusIn { .. } => {
+                            let _ = write_ndjson(&mut writer, &InputResponse::Ok);
+                        }
+                        InputRequest::KeyEvent { .. } => {
+                            // Drop connection without replying to simulate daemon crash.
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        unsafe { my_ime_client_focus_in(client) };
+        assert!(unsafe { my_ime_client_is_connected(client) });
+
+        // 4. Next key_event hits EOF -> Fail-Open and marks disconnected.
+        let mut resp = unsafe { my_ime_client_key_event(client, 19, b'r' as u32, 0, true) };
+        assert!(!resp.handled);
+        assert!(resp.commit.is_null());
+        assert!(resp.preedit.is_null());
+        unsafe { my_ime_key_response_free(&mut resp) };
+        assert!(!unsafe { my_ime_client_is_connected(client) });
+
+        unsafe { my_ime_client_free(client) };
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

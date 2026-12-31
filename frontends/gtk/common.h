@@ -15,6 +15,7 @@ typedef struct _MyImeGtkContext {
     GtkIMContext *fallback;
     gchar *preedit;
     gboolean preedit_visible;
+    uint64_t reset_generation;
 } MyImeGtkContext;
 
 typedef struct _MyImeGtkContextClass {
@@ -46,14 +47,17 @@ static inline uint32_t my_ime_gdk_modifiers_to_flags(GdkModifierType state) {
     if ((state & GDK_ALT_MASK) != 0) {
         mods |= MY_IME_MOD_ALT;
     }
+    if ((state & GDK_SUPER_MASK) != 0) {
+        mods |= MY_IME_MOD_SUPER;
+    }
 #else
     if ((state & GDK_MOD1_MASK) != 0) {
         mods |= MY_IME_MOD_ALT;
     }
-#endif
-    if ((state & GDK_SUPER_MASK) != 0) {
+    if ((state & (GDK_SUPER_MASK | GDK_MOD4_MASK)) != 0) {
         mods |= MY_IME_MOD_SUPER;
     }
+#endif
     if ((state & GDK_LOCK_MASK) != 0) {
         mods |= MY_IME_MOD_CAPS_LOCK;
     }
@@ -103,15 +107,21 @@ static inline gboolean my_ime_gtk_apply_response(MyImeGtkContext *self, MyImeKey
     g_object_ref(self);
 
     if (commit_copy != NULL) {
+        uint64_t gen_before = self->reset_generation;
         if (self->preedit_visible) {
             my_ime_gtk_set_preedit(self, "");
         }
         g_signal_emit_by_name(self, "commit", commit_copy);
-        if (preedit_copy != NULL && preedit_copy[0] != '\0') {
+        /* Skip restoring preedit_copy if a re-entrant reset()/focus_out() ran inside "commit". */
+        if (preedit_copy != NULL && preedit_copy[0] != '\0' && self->reset_generation == gen_before) {
             my_ime_gtk_set_preedit(self, preedit_copy);
         }
     } else if (preedit_copy != NULL) {
         my_ime_gtk_set_preedit(self, preedit_copy);
+    } else if (self->preedit_visible && !my_ime_client_is_connected(self->client)) {
+        /* Daemon disconnected mid-composition (Fail-Open): clear stale underline
+         * without disturbing live preedit on normal modifier-only bypasses. */
+        my_ime_gtk_set_preedit(self, "");
     }
 
     g_object_unref(self);
@@ -146,6 +156,7 @@ static inline void my_ime_gtk_common_init(MyImeGtkContext *self) {
     }
     self->preedit = g_strdup("");
     self->preedit_visible = FALSE;
+    self->reset_generation = 0u;
 }
 
 static inline void my_ime_gtk_common_finalize(MyImeGtkContext *self) {
@@ -168,6 +179,7 @@ static inline void my_ime_gtk_common_focus_in(MyImeGtkContext *self) {
 }
 
 static inline void my_ime_gtk_common_focus_out(MyImeGtkContext *self) {
+    self->reset_generation++;
     MyImeKeyResponse resp = my_ime_client_focus_out(self->client);
     (void)my_ime_gtk_apply_response(self, &resp);
     if (self->fallback != NULL) {
@@ -176,6 +188,7 @@ static inline void my_ime_gtk_common_focus_out(MyImeGtkContext *self) {
 }
 
 static inline void my_ime_gtk_common_reset(MyImeGtkContext *self) {
+    self->reset_generation++;
     MyImeKeyResponse resp = my_ime_client_reset(self->client);
     (void)my_ime_gtk_apply_response(self, &resp);
     if (self->fallback != NULL) {

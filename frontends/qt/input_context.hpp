@@ -22,9 +22,13 @@ public:
 
 private:
     bool applyResponse(QObject *target, MyImeKeyResponse &resp);
+    void clearSuppressedToggleRepeat();
 
     MyImeClient *client_ = nullptr;
     QPointer<QObject> focus_object_;
     bool has_focus_object_ = false;
     QString current_preedit_;
+    bool has_suppressed_toggle_repeat_ = false;
+    uint32_t suppressed_toggle_keycode_ = 0;
+    int suppressed_toggle_qt_key_ = 0;
 };

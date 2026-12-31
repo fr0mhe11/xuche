@@ -56,6 +56,12 @@ MyImeClient *my_ime_client_new_with_socket_dir(uint32_t protocol, const char *so
 /** Frees a client handle created by `my_ime_client_new*`. NULL-safe. */
 void my_ime_client_free(MyImeClient *client);
 
+/**
+ * Returns true if `client` currently holds an active daemon socket connection.
+ * Returns false for NULL or after a Fail-Open disconnect.
+ */
+bool my_ime_client_is_connected(const MyImeClient *client);
+
 /** Notifies the daemon that this input context gained focus. NULL-safe. */
 void my_ime_client_focus_in(MyImeClient *client);
 

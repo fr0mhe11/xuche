@@ -15,6 +15,10 @@ pub struct HangulEngine {
     config: Config,
     mode: InputMode,
     composition: Composition,
+    /// Tracks a modifier toggle key pressed while `toggle_modifier_on_release` is
+    /// enabled; toggled on matching solo Release and cancelled by any other key,
+    /// `Reset`, or `FocusOut`.
+    pending_release_toggle: Option<u32>,
 }
 
 impl HangulEngine {
@@ -24,6 +28,7 @@ impl HangulEngine {
             config,
             mode,
             composition: Composition::Empty,
+            pending_release_toggle: None,
         }
     }
 
@@ -32,6 +37,7 @@ impl HangulEngine {
             config,
             mode,
             composition: Composition::Empty,
+            pending_release_toggle: None,
         }
     }
 
@@ -53,6 +59,7 @@ impl HangulEngine {
 
     /// Sets the input mode, flushing any active preedit if switching away from Hangul.
     pub fn set_mode(&mut self, mode: InputMode) -> KeyResponse {
+        self.pending_release_toggle = None;
         self.mode = mode;
         if mode == InputMode::Latin {
             self.flush()
@@ -63,6 +70,7 @@ impl HangulEngine {
 
     /// Flushes any active preedit (used for `FocusOut` / `Reset`).
     pub fn flush(&mut self) -> KeyResponse {
+        self.pending_release_toggle = None;
         if let Some(committed) = self.composition.flush() {
             KeyResponse::flush_and_bypass(committed)
         } else {
@@ -83,9 +91,38 @@ impl HangulEngine {
         modifiers: Modifiers,
         pressed: bool,
     ) -> KeyResponse {
-        // 1. Key releases are always bypassed without mutating composition state.
+        // 1. Key releases normally bypass without mutating composition state,
+        //    except when completing a solo modifier release toggle (still returning
+        //    `handled: false` to preserve Wayland/X11 press/release symmetry).
         if !pressed {
+            if self.config.toggle_modifier_on_release
+                && self.pending_release_toggle == Some(incoming_keysym)
+            {
+                self.pending_release_toggle = None;
+                let committed = self.composition.flush();
+                self.mode = self.mode.toggle();
+                return match committed {
+                    Some(text) => KeyResponse::flush_and_bypass(text),
+                    None => KeyResponse::bypass(),
+                };
+            }
             return KeyResponse::bypass();
+        }
+
+        // 1b. When `toggle_modifier_on_release` is active, arm a modifier toggle on
+        //     Press (keeping it armed across OS key repeats of the same keysym) and
+        //     cancel it whenever any DIFFERENT key is pressed.
+        if self.config.toggle_modifier_on_release {
+            if self.pending_release_toggle == Some(incoming_keysym) {
+                return KeyResponse::bypass();
+            }
+            if keysym::is_modifier(incoming_keysym)
+                && self.config.is_toggle_key(incoming_keysym, modifiers)
+            {
+                self.pending_release_toggle = Some(incoming_keysym);
+                return KeyResponse::bypass();
+            }
+            self.pending_release_toggle = None;
         }
 
         // 2. Configured Hangul/Latin toggle keys flush active preedit and toggle mode.
@@ -815,5 +852,110 @@ mod tests {
         assert_eq!(resp, KeyResponse::flush_and_bypass("한".into()));
         assert_eq!(eng.mode(), InputMode::Latin);
         assert!(!eng.has_preedit());
+    }
+
+    #[test]
+    fn modifier_release_toggle_solo_alt_r_and_os_repeat_keeps_press_release_symmetric() {
+        let cfg = Config {
+            toggle_modifier_on_release: true,
+            ..Config::default()
+        };
+        let mut eng = HangulEngine::with_mode(cfg, InputMode::Hangul);
+        type_ascii(&mut eng, "gks"); // 한
+
+        // Press Alt_R: armed and bypassed (handled=false), mode and preedit unchanged.
+        assert_eq!(
+            press(&mut eng, keysym::ALT_R, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+        assert_eq!(eng.preedit(), "한");
+
+        // Repeated Alt_R Press (OS key repeat of same keysym) MUST NOT cancel pending toggle.
+        assert_eq!(
+            press(&mut eng, keysym::ALT_R, Modifiers::ALT),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+
+        // Solo Release Alt_R: flushes preedit, toggles mode, and returns handled=false.
+        assert_eq!(
+            release(&mut eng, keysym::ALT_R, Modifiers::ALT),
+            KeyResponse::flush_and_bypass("한".into())
+        );
+        assert_eq!(eng.mode(), InputMode::Latin);
+        assert!(!eng.has_preedit());
+
+        // Second solo Alt_R press/release toggles back to Hangul (handled=false, no commit).
+        assert_eq!(
+            press(&mut eng, keysym::ALT_R, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            release(&mut eng, keysym::ALT_R, Modifiers::ALT),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+    }
+
+    #[test]
+    fn modifier_release_toggle_cancels_on_shortcut_or_reset_and_preserves_non_modifier_press() {
+        let cfg = Config {
+            toggle_modifier_on_release: true,
+            toggle_keys: vec![
+                config::KeyBinding::new(keysym::HANGUL, Modifiers::empty()),
+                config::KeyBinding::new(keysym::ALT_R, Modifiers::empty()),
+                config::KeyBinding::new(keysym::ISO_LEVEL3_SHIFT, Modifiers::empty()),
+                config::KeyBinding::new(keysym::SPACE, Modifiers::SHIFT),
+            ],
+            ..Config::default()
+        };
+        let mut eng = HangulEngine::with_mode(cfg, InputMode::Hangul);
+        type_ascii(&mut eng, "rk"); // 가
+
+        // Alt_R + Tab: Tab cancels pending toggle, flushes preedit, and Alt_R release does NOT toggle.
+        assert_eq!(
+            press(&mut eng, keysym::ALT_R, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            press(&mut eng, keysym::TAB, Modifiers::ALT),
+            KeyResponse::flush_and_bypass("가".into())
+        );
+        assert_eq!(
+            release(&mut eng, keysym::ALT_R, Modifiers::ALT),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+
+        // Alt_R followed by Reset/FocusOut cancels pending toggle.
+        assert_eq!(
+            press(&mut eng, keysym::ALT_R, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.flush(), KeyResponse::bypass());
+        assert_eq!(
+            release(&mut eng, keysym::ALT_R, Modifiers::ALT),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+
+        // ISO_Level3_Shift solo release toggles cleanly (handled=false).
+        assert_eq!(
+            press(&mut eng, keysym::ISO_LEVEL3_SHIFT, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            release(&mut eng, keysym::ISO_LEVEL3_SHIFT, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.mode(), InputMode::Latin);
+
+        // Non-modifier toggles (Shift+Space, Hangul) still fire immediately on Press.
+        assert_eq!(
+            press(&mut eng, keysym::SPACE, Modifiers::SHIFT),
+            KeyResponse::handled()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
     }
 }
