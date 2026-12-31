@@ -1,0 +1,17 @@
+[package]
+name = "client-sdk-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "my_ime_client"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+client-sdk.workspace = true
+protocol.workspace = true
+
+[dev-dependencies]
+config.workspace = true
+daemon = { path = "../daemon" }
+tokio.workspace = true

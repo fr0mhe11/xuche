@@ -103,6 +103,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "client-sdk-ffi"
+version = "0.1.0"
+dependencies = [
+ "client-sdk",
+ "config",
+ "daemon",
+ "protocol",
+ "tokio",
+]
+
+[[package]]
 name = "config"
 version = "0.1.0"
 dependencies = [
