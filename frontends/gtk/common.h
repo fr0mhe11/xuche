@@ -1,0 +1,184 @@
+#ifndef MY_IME_GTK_COMMON_H
+#define MY_IME_GTK_COMMON_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <gtk/gtk.h>
+
+#include "my_ime_client.h"
+
+typedef struct _MyImeGtkContext {
+    GtkIMContext parent_instance;
+    MyImeClient *client;
+    gchar *preedit;
+    gboolean preedit_visible;
+} MyImeGtkContext;
+
+typedef struct _MyImeGtkContextClass {
+    GtkIMContextClass parent_class;
+} MyImeGtkContextClass;
+
+/* XKB/GDK hardware keycodes are evdev + 8; normalize back to evdev range. */
+static inline uint32_t my_ime_normalize_keycode(guint16 hardware_keycode) {
+    return hardware_keycode >= 8u ? (uint32_t)(hardware_keycode - 8u) : (uint32_t)hardware_keycode;
+}
+
+/* Maps GDK modifier state to protocol::Modifiers / MY_IME_MOD_* bitmask. */
+static inline uint32_t my_ime_gdk_modifiers_to_flags(GdkModifierType state) {
+    uint32_t mods = 0u;
+    if ((state & GDK_SHIFT_MASK) != 0) {
+        mods |= MY_IME_MOD_SHIFT;
+    }
+    if ((state & GDK_CONTROL_MASK) != 0) {
+        mods |= MY_IME_MOD_CTRL;
+    }
+#if GTK_CHECK_VERSION(4, 0, 0)
+    if ((state & GDK_ALT_MASK) != 0) {
+        mods |= MY_IME_MOD_ALT;
+    }
+#else
+    if ((state & GDK_MOD1_MASK) != 0) {
+        mods |= MY_IME_MOD_ALT;
+    }
+#endif
+    if ((state & GDK_SUPER_MASK) != 0) {
+        mods |= MY_IME_MOD_SUPER;
+    }
+    if ((state & GDK_LOCK_MASK) != 0) {
+        mods |= MY_IME_MOD_CAPS_LOCK;
+    }
+    return mods;
+}
+
+/* Updates local preedit buffer and emits GTK preedit lifecycle signals in strict order:
+ * - empty -> non-empty: preedit-start -> preedit-changed
+ * - non-empty -> empty: preedit-changed -> preedit-end
+ * - non-empty -> non-empty: preedit-changed
+ */
+static inline void my_ime_gtk_set_preedit(MyImeGtkContext *self, const char *text) {
+    const char *safe_text = (text != NULL) ? text : "";
+    g_free(self->preedit);
+    self->preedit = g_strdup(safe_text);
+
+    gboolean now_visible = (self->preedit[0] != '\0');
+    if (!self->preedit_visible && now_visible) {
+        self->preedit_visible = TRUE;
+        g_signal_emit_by_name(self, "preedit-start");
+        g_signal_emit_by_name(self, "preedit-changed");
+    } else if (self->preedit_visible && !now_visible) {
+        self->preedit_visible = FALSE;
+        g_signal_emit_by_name(self, "preedit-changed");
+        g_signal_emit_by_name(self, "preedit-end");
+    } else if (self->preedit_visible && now_visible) {
+        g_signal_emit_by_name(self, "preedit-changed");
+    }
+}
+
+/* Applies an atomic MyImeKeyResponse to the GTK IM context and always frees resp.
+ *
+ * Preedit is cleared BEFORE emitting "commit" and `self` is ref-guarded so a
+ * re-entrant gtk_im_context_reset() or context destruction inside the client's
+ * commit handler cannot cause double-commits or use-after-free.
+ */
+static inline gboolean my_ime_gtk_apply_response(MyImeGtkContext *self, MyImeKeyResponse *resp) {
+    gboolean handled = resp->handled ? TRUE : FALSE;
+    gboolean has_commit = (resp->commit != NULL && resp->commit[0] != '\0');
+    gboolean has_preedit = (resp->preedit != NULL);
+
+    gchar *commit_copy = has_commit ? g_strdup(resp->commit) : NULL;
+    gchar *preedit_copy = has_preedit ? g_strdup(resp->preedit) : NULL;
+
+    my_ime_key_response_free(resp);
+
+    g_object_ref(self);
+
+    if (commit_copy != NULL) {
+        if (self->preedit_visible) {
+            my_ime_gtk_set_preedit(self, "");
+        }
+        g_signal_emit_by_name(self, "commit", commit_copy);
+        if (preedit_copy != NULL && preedit_copy[0] != '\0') {
+            my_ime_gtk_set_preedit(self, preedit_copy);
+        }
+    } else if (preedit_copy != NULL) {
+        my_ime_gtk_set_preedit(self, preedit_copy);
+    }
+
+    g_object_unref(self);
+    g_free(commit_copy);
+    g_free(preedit_copy);
+
+    return handled;
+}
+
+static inline void my_ime_gtk_common_init(MyImeGtkContext *self) {
+    self->client = my_ime_client_new(MY_IME_PROTOCOL_GTK);
+    self->preedit = g_strdup("");
+    self->preedit_visible = FALSE;
+}
+
+static inline void my_ime_gtk_common_finalize(MyImeGtkContext *self) {
+    my_ime_client_free(self->client);
+    self->client = NULL;
+    g_free(self->preedit);
+    self->preedit = NULL;
+    self->preedit_visible = FALSE;
+}
+
+static inline void my_ime_gtk_common_focus_in(MyImeGtkContext *self) {
+    my_ime_client_focus_in(self->client);
+}
+
+static inline void my_ime_gtk_common_focus_out(MyImeGtkContext *self) {
+    MyImeKeyResponse resp = my_ime_client_focus_out(self->client);
+    (void)my_ime_gtk_apply_response(self, &resp);
+}
+
+static inline void my_ime_gtk_common_reset(MyImeGtkContext *self) {
+    MyImeKeyResponse resp = my_ime_client_reset(self->client);
+    (void)my_ime_gtk_apply_response(self, &resp);
+}
+
+static inline void my_ime_gtk_common_set_cursor_location(
+    MyImeGtkContext *self,
+    const GdkRectangle *area
+) {
+    if (area == NULL) {
+        return;
+    }
+    my_ime_client_set_cursor_rect(self->client, area->x, area->y, area->width, area->height);
+}
+
+/* GTK contract:
+ * - `*cursor_pos` is measured in Unicode characters (`g_utf8_strlen`).
+ * - Pango underline attribute `[start_index, end_index)` is in UTF-8 bytes (`strlen`).
+ */
+static inline void my_ime_gtk_common_get_preedit_string(
+    MyImeGtkContext *self,
+    gchar **str,
+    PangoAttrList **attrs,
+    gint *cursor_pos
+) {
+    const gchar *text = (self->preedit != NULL) ? self->preedit : "";
+    size_t byte_len = strlen(text);
+
+    if (str != NULL) {
+        *str = g_strdup(text);
+    }
+    if (cursor_pos != NULL) {
+        *cursor_pos = (gint)g_utf8_strlen(text, (gssize)byte_len);
+    }
+    if (attrs != NULL) {
+        *attrs = pango_attr_list_new();
+        if (byte_len > 0) {
+            PangoAttribute *underline = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
+            underline->start_index = 0u;
+            underline->end_index = (guint)byte_len;
+            pango_attr_list_insert(*attrs, underline);
+        }
+    }
+}
+
+#endif /* MY_IME_GTK_COMMON_H */
