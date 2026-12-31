@@ -10,19 +10,24 @@ use crate::layout::KeyAction;
 pub struct CompositionRules {
     /// 2-bulsik 도깨비불: move trailing jongseong to the next syllable's choseong when a vowel arrives.
     pub treat_jong_as_cho: bool,
-    /// 3-bulsik doubled choseong composition (`ㄱ + ㄱ -> ㄲ`, etc.).
-    /// MUST stay `false` for 2-bulsik so `ㄱ + ㄱ` commits `ㄱ` and starts a new `ㄱ`.
+    /// Doubled choseong composition (`ㄱ + ㄱ -> ㄲ`, etc.) and `ㄲ -> ㄱ` BackSpace
+    /// decomposition. Always `true` on 3-bulsik; defaults to `false` on 2-bulsik
+    /// (standard `ㄱ + ㄱ -> ㄱㄱ`) and can be opted in via `Config::compose_choseong_ssang`.
     pub compose_cho_ssang: bool,
     /// 3-bulsik out-of-order syllable composition (모아치기: `ㅏ + ㄱ -> 가`, `ㄱ + $ㄱ + ㅏ -> 각`).
     pub flexible_order: bool,
 }
 
 impl CompositionRules {
-    pub const fn for_layout(layout: HangulLayout, flexible_compose_order: bool) -> Self {
+    pub const fn for_layout(
+        layout: HangulLayout,
+        flexible_compose_order: bool,
+        compose_choseong_ssang: bool,
+    ) -> Self {
         match layout {
             HangulLayout::Dubeolsik => Self {
                 treat_jong_as_cho: true,
-                compose_cho_ssang: false,
+                compose_cho_ssang: compose_choseong_ssang,
                 flexible_order: false,
             },
             HangulLayout::Sebeolsik390 | HangulLayout::SebeolsikFinal => Self {
@@ -135,6 +140,26 @@ impl Composition {
                     committed
                 }
             }
+            // Standalone 2-bulsik doubled (`ㄱ+ㄱ -> ㄲ`) and compound (`ㅂ+ㅅ -> ㅄ`, `ㄱ+ㅅ -> ㄳ`, ...)
+            // consonants when `compose_cho_ssang` is enabled.
+            (Some(prev_cho), None, None) if rules.compose_cho_ssang => {
+                if let Some(ssang) = prev_cho.try_combine_ssang(cho_in) {
+                    self.cho = Some(ssang);
+                    None
+                } else if let Some(combined_jong) = prev_cho
+                    .to_jongseong()
+                    .zip(jong_in)
+                    .and_then(|(j1, j2)| j1.try_combine(j2))
+                {
+                    self.cho = None;
+                    self.jong = Some(combined_jong);
+                    None
+                } else {
+                    let committed = self.flush();
+                    self.cho = Some(cho_in);
+                    committed
+                }
+            }
             _ => self.feed_cho(cho_in, rules),
         }
     }
@@ -170,22 +195,39 @@ impl Composition {
         composable_in: bool,
         rules: CompositionRules,
     ) -> Option<String> {
-        // 2-bulsik 도깨비불: split trailing jongseong into the next syllable's choseong.
+        // 2-bulsik 도깨비불: split trailing jongseong (or standalone compound jamo `ㅄ+ㅏ -> ㅂ사`)
+        // into the next syllable's choseong.
         if rules.treat_jong_as_cho {
-            if let (Some(c), Some(v), Some(j)) = (self.cho, self.jung, self.jong) {
-                let (committed, next_cho) = match j.split_for_vowel() {
-                    JongSplit::Single(next_cho) => (compose_syllable(c, v, None), next_cho),
-                    JongSplit::Compound(rem_jong, next_cho) => {
-                        (compose_syllable(c, v, Some(rem_jong)), next_cho)
-                    }
-                };
-                *self = Self {
-                    cho: Some(next_cho),
-                    jung: Some(jung_in),
-                    jung_composable: composable_in,
-                    jong: None,
-                };
-                return Some(committed.to_string());
+            if let Some(j) = self.jong {
+                if let (Some(c), Some(v)) = (self.cho, self.jung) {
+                    let (committed, next_cho) = match j.split_for_vowel() {
+                        JongSplit::Single(next_cho) => (compose_syllable(c, v, None), next_cho),
+                        JongSplit::Compound(rem_jong, next_cho) => {
+                            (compose_syllable(c, v, Some(rem_jong)), next_cho)
+                        }
+                    };
+                    *self = Self {
+                        cho: Some(next_cho),
+                        jung: Some(jung_in),
+                        jung_composable: composable_in,
+                        jong: None,
+                    };
+                    return Some(committed.to_string());
+                } else if self.cho.is_none() && self.jung.is_none() {
+                    let (committed, next_cho) = match j.split_for_vowel() {
+                        JongSplit::Single(next_cho) => (None, next_cho),
+                        JongSplit::Compound(rem_jong, next_cho) => {
+                            (Some(rem_jong.compat_jamo().to_string()), next_cho)
+                        }
+                    };
+                    *self = Self {
+                        cho: Some(next_cho),
+                        jung: Some(jung_in),
+                        jung_composable: composable_in,
+                        jong: None,
+                    };
+                    return committed;
+                }
             }
         }
 
@@ -259,7 +301,18 @@ impl Composition {
     /// Decomposes the active syllable by one jamo. Returns `false` if empty.
     pub fn backspace(&mut self, rules: CompositionRules) -> bool {
         if let Some(j) = self.jong {
-            self.jong = j.decompose_backspace();
+            let remaining = j.decompose_backspace();
+            if self.cho.is_none() && self.jung.is_none() && rules.treat_jong_as_cho {
+                // Restoring a standalone 2-bulsik compound consonant (`ㅄ -> ㅂ`) puts `ㅂ`
+                // back in `cho` so subsequent vowels (`바`) or consonants (`ㅄ`/`ㅃ`) compose.
+                self.jong = None;
+                self.cho = remaining.and_then(|rem| match rem.split_for_vowel() {
+                    JongSplit::Single(cho) => Some(cho),
+                    JongSplit::Compound(_, _) => None,
+                });
+            } else {
+                self.jong = remaining;
+            }
             true
         } else if let Some(v) = self.jung {
             if let Some(prev_v) = v.decompose_backspace() {

@@ -170,3 +170,23 @@ When `"ㅌㅌㅌㅌㅌ가"` (`가` composing) is active and `BackSpace` is held:
 - **GNOME isolation:** All three GNOME/Mutter workarounds live strictly inside `crates/frontend-ibus-engine`. `crates/frontend-ibus` (non-GNOME standalone IBus server) only received safe `last_preedit` tracking and `MY_IME_DEBUG` tracing; `crates/engine` and `crates/daemon` required **zero changes**.
 - **Layout field (`"default"`):** Setting `IBusEngineDesc` layout to `"default"` (matching `ibus-hangul`) avoids harmless XWayland `setxkbmap` warnings when activating `my-ime` on Wayland.
 - **Opt-in tracing (`MY_IME_DEBUG=1`):** Zero-overhead tracing (`MY_IME_LOG=stderr` or file path) with monotonic `+ms` timestamps, microsecond `dt`, action/deferred summaries, and automatic redaction for `PASSWORD(8)`/`PIN(9)` fields.
+
+---
+
+## 7. Finding 4: Per-Application Mode Scope & Qt6 Wayland Preedit Ghost (Deferred Roadmap)
+
+### 7.1 Why `mode_scope = "per_context"` Does Not Isolate Windows on GNOME Wayland
+- `inputMethod.js` creates **one single `IBus.InputContext` (`'gnome-shell'`)** shared across every Wayland `zwp_text_input_v3` client (GTK4, Qt6 `wayland`, Chromium, Electron, Firefox/Zen, Flatpak).
+- `ibus-daemon` routes all of them through one `/org/freedesktop/IBus/Engine/1` → one `InputClient` (`ContextId`) in `my-ime-daemon`, so toggling Hangul/Latin in one window changes it for all Wayland windows.
+- Even enabling `FocusId = true` (`FocusInId`/`FocusOutId`) only separates direct-IBus / XWayland clients (`GTK_IM_MODULE=ibus` / `QT_IM_MODULE=ibus`), not native Wayland `zwp_text_input_v3` apps. (Similarly, `frontend-wayland` via `zwp_input_method_v1`/`v2` receives no app/window ID from the Wayland protocol itself.)
+- **Current recommendation:** Keep `mode_scope = "global"` on GNOME Wayland (note: GNOME's built-in `org.gnome.desktop.input-sources per-window` switches GNOME input sources, which does not apply when `my-ime` handles both English and Hangul internally as a single source). `my-ime-settings` locks `Mode Scope` to `Global` on GNOME Wayland.
+
+### 7.2 Upstream Qt6 Wayland (`QWaylandTextInputv3`) Focus-Out Preedit Ghost
+- **Observed Symptom (FeatherPad / Qt6):** Leaving a Qt6 Wayland window mid-composition (`"ㅁ"` underlined), switching to Latin in another window, and returning to type Latin leaves `"ㅁ"` permanently underlined with no I-beam caret while new Latin text appends right after it (`_ㅁ_sadasdasdsad`).
+- **Root Cause:** GNOME Shell's `vfunc_focus_out()` sets `this._currentFocus = null` before calling IBus `Reset`/`FocusOut`, so no IBus engine can deliver post-leave signals; Qt6's `QWaylandTextInputv3` fails to commit/clear `QPlainTextEdit`'s `preeditArea` on `zwp_text_input_v3.leave`/`disable`. Wire comparison against `/tmp/ibus-wire-hangul.log` confirmed `my-ime-ibus-engine` emits the exact same IBus signals as `ibus-hangul` (`UpdatePreeditText(..., mode=1)` + silent `Reset`/`FocusOut`).
+- **Workaround (Qt6 only):** Launching with `QT_IM_MODULES=ibus` routes through `QIBusPlatformInputContext`, which properly commits/clears preedit on focus-out.
+
+### 7.3 Deferred Future Work: True Per-Application Mode via Optional Compositor Bridge
+- **GNOME Wayland:** Build a minimal optional GNOME Shell Extension listening to `global.display`'s `notify::focus-window` and sending the focused window's `wm_class` / window ID to `my-ime-daemon` over IPC (plus daemon `ActiveAppChanged` / app-scoped mode tracking). Works uniformly across GTK4, Qt6, Chromium, Electron, and Flatpak without setting `GTK_IM_MODULE`/`QT_IM_MODULE` env vars.
+- **Trade-off to keep in mind:** GNOME Shell extensions require `metadata.json` version bumps every 6 months per GNOME release (the same maintenance burden behind `kimpanel`), so this should remain strictly optional with graceful fallback to `Global` mode.
+- **Non-GNOME Wayland (`frontend-wayland`):** Same daemon-side app-focus IPC can later accept focused `app_id` from compositor-specific bridges (Hyprland IPC, Sway IPC, KWin script).

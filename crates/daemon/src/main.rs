@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use config::Config;
-use daemon::start_server;
-use protocol::paths::default_socket_dir;
+use daemon::{start_server_with_config_path, RunningDaemon};
+use protocol::paths::{default_config_path, default_socket_dir};
 use tokio::signal::unix::{signal, SignalKind};
 
 struct CliArgs {
@@ -49,18 +49,6 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
-fn default_config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("my-ime").join("config.toml"));
-        }
-    }
-    env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".config/my-ime/config.toml"))
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = match parse_args() {
@@ -82,7 +70,7 @@ async fn main() -> ExitCode {
         None => Config::default(),
     };
 
-    let running = match start_server(&cli.socket_dir, cfg) {
+    let running = match start_server_with_config_path(&cli.socket_dir, cfg, cli.config_path) {
         Ok(d) => d,
         Err(err) => {
             eprintln!("my-ime-daemon: failed to start: {err}");
@@ -90,23 +78,45 @@ async fn main() -> ExitCode {
         }
     };
 
-    wait_for_shutdown_signal().await;
+    run_signal_loop(&running).await;
     running.shutdown().await;
     ExitCode::SUCCESS
 }
 
-async fn wait_for_shutdown_signal() {
+async fn run_signal_loop(running: &RunningDaemon) {
     let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sighup = signal(SignalKind::hangup()).ok();
 
-    match sigterm.as_mut() {
-        Some(term) => {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = async {
+                if let Some(ref mut term) = sigterm {
+                    term.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => break,
+            _ = running.wait_shutdown() => break,
+            _ = async {
+                if let Some(ref mut hup) = sighup {
+                    hup.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                match running.reload_config() {
+                    Ok(status) => {
+                        eprintln!(
+                            "my-ime-daemon: reloaded config (layout={}, flexible_compose_order={})",
+                            status.layout, status.flexible_compose_order
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("my-ime-daemon: SIGHUP reload failed: {err}");
+                    }
+                }
             }
-        }
-        None => {
-            let _ = tokio::signal::ctrl_c().await;
         }
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "my-ime"
+path = "src/main.rs"
+
+[dependencies]
+client-sdk.workspace = true
+config.workspace = true
+engine.workspace = true
+protocol.workspace = true
+serde_json.workspace = true

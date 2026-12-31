@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use config::{Config, ModeScope};
 use engine::HangulEngine;
-use protocol::{ContextId, InputMode, InputRequest, InputResponse, KeyResponse, OutputEvent};
+use protocol::{
+    ContextId, DaemonStatus, InputMode, InputRequest, InputResponse, KeyResponse, OutputEvent,
+};
 
 /// Synchronous result of applying an `InputRequest` to `ContextManager`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +54,36 @@ impl ContextManager {
         self.contexts.len()
     }
 
+    /// Returns a live status snapshot of the daemon and its active configuration.
+    pub fn status(&self, pid: u32, config_path: Option<String>) -> DaemonStatus {
+        DaemonStatus {
+            pid,
+            layout: self.config.layout.as_str().to_string(),
+            mode: self.global_mode,
+            mode_scope: self.config.mode_scope.as_str().to_string(),
+            flexible_compose_order: self.config.flexible_compose_order,
+            compose_choseong_ssang: self.config.compose_choseong_ssang,
+            active_contexts: self.contexts.len(),
+            config_path,
+        }
+    }
+
+    /// Hot-reloads configuration across `ContextManager` and all active engines
+    /// without restarting clients or dropping input mode.
+    pub fn reload_config(&mut self, new_config: Config) -> Vec<OutputEvent> {
+        self.config = new_config.clone();
+        let mut events = Vec::new();
+        for (&id, eng) in self.contexts.iter_mut() {
+            let flush = eng.update_config(new_config.clone());
+            if self.focused_id == Some(id) && flush.preedit.is_some() {
+                events.push(OutputEvent::PreeditChanged {
+                    text: String::new(),
+                });
+            }
+        }
+        events
+    }
+
     /// Processes an IPC `InputRequest`, returning the synchronous `InputResponse`
     /// and any `OutputEvent`s to broadcast asynchronously.
     pub fn handle(&mut self, request: InputRequest) -> HandleResult {
@@ -69,6 +101,14 @@ impl ContextManager {
                 modifiers,
                 pressed,
             } => self.key_event(id, keycode, keysym, modifiers, pressed),
+            InputRequest::Status => HandleResult::response_only(InputResponse::Status(
+                self.status(std::process::id(), None),
+            )),
+            InputRequest::ReloadConfig | InputRequest::Shutdown => {
+                HandleResult::response_only(InputResponse::Error {
+                    message: "control request must be handled by daemon server".to_string(),
+                })
+            }
         }
     }
 

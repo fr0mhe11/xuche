@@ -263,7 +263,7 @@ pub fn build_ibus_engine_desc() -> zbus::zvariant::Result<Structure<'static>> {
         .add_field(99u32) // 11: u (rank)
         .add_field("") // 12: s (hotkeys)
         .add_field("한") // 13: s (symbol)
-        .add_field("") // 14: s (setup)
+        .add_field("my-ime-settings") // 14: s (setup)
         .add_field("") // 15: s (layout_variant)
         .add_field("") // 16: s (layout_option)
         .add_field(env!("CARGO_PKG_VERSION")) // 17: s (version)

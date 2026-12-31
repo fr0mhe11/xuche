@@ -1,8 +1,13 @@
 //! Pure-`std` thin-client SDK for `my-ime` frontends and output receivers.
 
+pub mod control;
 pub mod input;
 pub mod output;
 
+pub use control::{
+    query_status, query_status_with_timeout, reload_config, request_shutdown,
+    DEFAULT_CONTROL_TIMEOUT,
+};
 pub use input::{InputClient, DEFAULT_IO_TIMEOUT};
 pub use output::OutputSubscriber;
 

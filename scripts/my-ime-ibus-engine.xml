@@ -26,6 +26,7 @@
       <description>Modular Korean Hangul Input Method</description>
       <rank>99</rank>
       <symbol>한</symbol>
+      <setup>/usr/local/bin/my-ime-settings</setup>
     </engine>
   </engines>
 </component>

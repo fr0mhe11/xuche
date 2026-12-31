@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub const ENV_SOCKET_DIR: &str = "MY_IME_SOCKET_DIR";
 pub const INPUT_SOCKET_NAME: &str = "input.sock";
 pub const EVENTS_SOCKET_NAME: &str = "events.sock";
+pub const PID_FILE_NAME: &str = "daemon.pid";
 
 /// Resolves the socket directory:
 /// 1. `$MY_IME_SOCKET_DIR` if set and non-empty (useful for tests/overrides)
@@ -25,10 +26,33 @@ pub fn default_socket_dir() -> PathBuf {
     env::temp_dir().join("my-ime")
 }
 
+/// Resolves the default user configuration file path:
+/// 1. `$XDG_CONFIG_HOME/my-ime/config.toml` if set and non-empty
+/// 2. `$HOME/.config/my-ime/config.toml` if set and non-empty
+pub fn default_config_path() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("my-ime").join("config.toml"));
+        }
+    }
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/my-ime/config.toml"))
+}
+
 pub fn input_socket_path(dir: &Path) -> PathBuf {
     dir.join(INPUT_SOCKET_NAME)
 }
 
 pub fn events_socket_path(dir: &Path) -> PathBuf {
     dir.join(EVENTS_SOCKET_NAME)
+}
+
+pub fn pid_file_path(dir: &Path) -> PathBuf {
+    dir.join(PID_FILE_NAME)
+}
+
+pub fn frontend_pid_file_path(dir: &Path, frontend: &str) -> PathBuf {
+    dir.join(format!("frontend-{frontend}.pid"))
 }

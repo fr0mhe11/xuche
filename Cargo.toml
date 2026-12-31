@@ -6,6 +6,7 @@ members = [
     "crates/engine",
     "crates/daemon",
     "crates/client-sdk",
+    "crates/cli",
     "crates/output-cli",
     "crates/frontend-wayland",
     "crates/frontend-ibus",

@@ -78,6 +78,29 @@ impl Choseong {
             _ => None,
         }
     }
+
+    /// Maps a single choseong to its corresponding single jongseong (`None` for ㄸ/ㅃ/ㅉ).
+    pub const fn to_jongseong(self) -> Option<Jongseong> {
+        match self {
+            Self::Giyeok => Some(Jongseong::Giyeok),
+            Self::SsangGiyeok => Some(Jongseong::SsangGiyeok),
+            Self::Nieun => Some(Jongseong::Nieun),
+            Self::Digeut => Some(Jongseong::Digeut),
+            Self::Rieul => Some(Jongseong::Rieul),
+            Self::Mieum => Some(Jongseong::Mieum),
+            Self::Bieup => Some(Jongseong::Bieup),
+            Self::Siot => Some(Jongseong::Siot),
+            Self::SsangSiot => Some(Jongseong::SsangSiot),
+            Self::Ieung => Some(Jongseong::Ieung),
+            Self::Jieut => Some(Jongseong::Jieut),
+            Self::Chieut => Some(Jongseong::Chieut),
+            Self::Kieuk => Some(Jongseong::Kieuk),
+            Self::Tieut => Some(Jongseong::Tieut),
+            Self::Pieup => Some(Jongseong::Pieup),
+            Self::Hieuh => Some(Jongseong::Hieuh),
+            Self::SsangDigeut | Self::SsangBieup | Self::SsangJieut => None,
+        }
+    }
 }
 
 /// Unicode Hangul Jungseong (vowels, 21 entries in U+1161 order).

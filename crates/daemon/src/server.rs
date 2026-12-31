@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use config::Config;
-use protocol::paths::{events_socket_path, input_socket_path};
-use protocol::{decode_ndjson, encode_ndjson, ContextId, InputRequest, InputResponse, OutputEvent};
+use protocol::paths::{events_socket_path, input_socket_path, pid_file_path};
+use protocol::{
+    decode_ndjson, encode_ndjson, ContextId, DaemonStatus, InputRequest, InputResponse, OutputEvent,
+};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -36,6 +38,10 @@ pub struct RunningDaemon {
     socket_dir: PathBuf,
     input_path: PathBuf,
     events_path: PathBuf,
+    pid_path: PathBuf,
+    config_path: Option<PathBuf>,
+    manager: Arc<Mutex<ContextManager>>,
+    event_tx: broadcast::Sender<OutputEvent>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
 }
@@ -53,13 +59,33 @@ impl RunningDaemon {
         &self.events_path
     }
 
+    pub fn pid_file_path(&self) -> &Path {
+        &self.pid_path
+    }
+
+    /// Hot-reloads configuration from `config_path` (used by `SIGHUP` and tests).
+    pub fn reload_config(&self) -> Result<DaemonStatus, String> {
+        reload_manager_config(&self.manager, &self.event_tx, self.config_path.as_deref())
+    }
+
+    /// Waits until shutdown is requested (for example via IPC `InputRequest::Shutdown`).
+    pub async fn wait_shutdown(&self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     /// Signals all listeners and connection tasks to stop, waits for cleanup,
-    /// and removes the socket files.
+    /// and removes the socket and PID files.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.accept_task.await;
         remove_if_exists(&self.input_path);
         remove_if_exists(&self.events_path);
+        remove_if_exists(&self.pid_path);
     }
 }
 
@@ -71,11 +97,22 @@ pub fn start_server(
     socket_dir: impl Into<PathBuf>,
     config: Config,
 ) -> Result<RunningDaemon, DaemonError> {
+    start_server_with_config_path(socket_dir, config, None)
+}
+
+/// Same as [`start_server`], recording `config_path` so `ReloadConfig` / `SIGHUP`
+/// can hot-reload the TOML file at runtime.
+pub fn start_server_with_config_path(
+    socket_dir: impl Into<PathBuf>,
+    config: Config,
+    config_path: Option<PathBuf>,
+) -> Result<RunningDaemon, DaemonError> {
     let socket_dir = socket_dir.into();
     ensure_socket_dir(&socket_dir)?;
 
     let input_path = input_socket_path(&socket_dir);
     let events_path = events_socket_path(&socket_dir);
+    let pid_path = pid_file_path(&socket_dir);
 
     cleanup_stale_socket(&input_path)?;
     cleanup_stale_socket(&events_path)?;
@@ -88,6 +125,7 @@ pub fn start_server(
             return Err(DaemonError::Io(err));
         }
     };
+    let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
 
     let manager = Arc::new(Mutex::new(ContextManager::new(config)));
     let (event_tx, _) = broadcast::channel::<OutputEvent>(EVENT_BROADCAST_CAPACITY);
@@ -96,8 +134,10 @@ pub fn start_server(
     let accept_task = tokio::spawn(accept_loop(
         input_listener,
         events_listener,
-        manager,
-        event_tx,
+        Arc::clone(&manager),
+        event_tx.clone(),
+        config_path.clone(),
+        shutdown_tx.clone(),
         shutdown_rx,
     ));
 
@@ -105,9 +145,40 @@ pub fn start_server(
         socket_dir,
         input_path,
         events_path,
+        pid_path,
+        config_path,
+        manager,
+        event_tx,
         shutdown_tx,
         accept_task,
     })
+}
+
+fn config_path_string(config_path: Option<&Path>) -> Option<String> {
+    config_path.map(|p| p.display().to_string())
+}
+
+fn reload_manager_config(
+    manager: &Arc<Mutex<ContextManager>>,
+    event_tx: &broadcast::Sender<OutputEvent>,
+    config_path: Option<&Path>,
+) -> Result<DaemonStatus, String> {
+    let new_config = match config_path {
+        Some(path) => Config::load_or_default(path)
+            .map_err(|err| format!("failed to reload {}: {err}", path.display()))?,
+        None => Config::default(),
+    };
+    let mut mgr = manager
+        .lock()
+        .map_err(|_| "daemon state lock poisoned".to_string())?;
+    let events = mgr.reload_config(new_config);
+    let status = mgr.status(std::process::id(), config_path_string(config_path));
+    drop(mgr);
+
+    for event in events {
+        let _ = event_tx.send(event);
+    }
+    Ok(status)
 }
 
 fn ensure_socket_dir(dir: &Path) -> Result<(), DaemonError> {
@@ -143,6 +214,8 @@ async fn accept_loop(
     events_listener: UnixListener,
     manager: Arc<Mutex<ContextManager>>,
     event_tx: broadcast::Sender<OutputEvent>,
+    config_path: Option<PathBuf>,
+    shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut tasks: JoinSet<()> = JoinSet::new();
@@ -160,8 +233,10 @@ async fn accept_loop(
                     Ok((stream, _)) => {
                         let mgr = Arc::clone(&manager);
                         let tx = event_tx.clone();
+                        let cfg_path = config_path.clone();
+                        let shut_tx = shutdown_tx.clone();
                         let rx = shutdown_rx.clone();
-                        tasks.spawn(handle_input_connection(stream, mgr, tx, rx));
+                        tasks.spawn(handle_input_connection(stream, mgr, tx, cfg_path, shut_tx, rx));
                     }
                     Err(err) => {
                         eprintln!("my-ime-daemon: input.sock accept error: {err}");
@@ -194,6 +269,8 @@ async fn handle_input_connection(
     stream: UnixStream,
     manager: Arc<Mutex<ContextManager>>,
     event_tx: broadcast::Sender<OutputEvent>,
+    config_path: Option<PathBuf>,
+    shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -222,7 +299,32 @@ async fn handle_input_connection(
             break;
         }
 
+        let mut trigger_shutdown = false;
         let (response, events) = match decode_ndjson::<InputRequest>(&line) {
+            Ok(InputRequest::Status) => match manager.lock() {
+                Ok(mgr) => (
+                    InputResponse::Status(
+                        mgr.status(std::process::id(), config_path_string(config_path.as_deref())),
+                    ),
+                    Vec::new(),
+                ),
+                Err(_) => (
+                    InputResponse::Error {
+                        message: "daemon state lock poisoned".to_string(),
+                    },
+                    Vec::new(),
+                ),
+            },
+            Ok(InputRequest::ReloadConfig) => {
+                match reload_manager_config(&manager, &event_tx, config_path.as_deref()) {
+                    Ok(status) => (InputResponse::Status(status), Vec::new()),
+                    Err(message) => (InputResponse::Error { message }, Vec::new()),
+                }
+            }
+            Ok(InputRequest::Shutdown) => {
+                trigger_shutdown = true;
+                (InputResponse::Ok, Vec::new())
+            }
             Ok(req) => {
                 let destroyed_id = match req {
                     InputRequest::DestroyContext { id } => Some(id),
@@ -268,6 +370,10 @@ async fn handle_input_connection(
             break;
         }
         if write_half.flush().await.is_err() {
+            break;
+        }
+        if trigger_shutdown {
+            let _ = shutdown_tx.send(true);
             break;
         }
     }

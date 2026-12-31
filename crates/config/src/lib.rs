@@ -44,12 +44,31 @@ pub enum HangulLayout {
     SebeolsikFinal,
 }
 
+impl HangulLayout {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dubeolsik => "dubeolsik",
+            Self::Sebeolsik390 => "sebeolsik_390",
+            Self::SebeolsikFinal => "sebeolsik_final",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeScope {
     #[default]
     Global,
     PerContext,
+}
+
+impl ModeScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::PerContext => "per_context",
+        }
+    }
 }
 
 /// Key + modifier combination used for bindings such as Hangul/Latin toggle.
@@ -237,6 +256,11 @@ pub struct Config {
     /// When `true` on 3-bulsik layouts, allows out-of-order syllable composition
     /// (모아치기, e.g. `ㅏ + ㄱ -> 가`, `ㄱ + $ㄱ + ㅏ -> 각`).
     pub flexible_compose_order: bool,
+    /// When `true` on 2-bulsik (`dubeolsik`), pressing a compatible initial
+    /// consonant twice (`ㄱ+ㄱ -> ㄲ`, `ㄷ+ㄷ -> ㄸ`, `ㅂ+ㅂ -> ㅃ`, `ㅅ+ㅅ -> ㅆ`,
+    /// `ㅈ+ㅈ -> ㅉ`) composes the doubled choseong, and BackSpace decomposes
+    /// `ㄲ -> ㄱ`. Always enabled on 3-bulsik layouts.
+    pub compose_choseong_ssang: bool,
 }
 
 impl Default for Config {
@@ -248,6 +272,7 @@ impl Default for Config {
             toggle_keys: default_toggle_keys(),
             toggle_modifier_on_release: false,
             flexible_compose_order: false,
+            compose_choseong_ssang: false,
         }
     }
 }
@@ -304,6 +329,7 @@ mod tests {
         assert_eq!(cfg.initial_mode, InputMode::Latin);
         assert!(!cfg.toggle_modifier_on_release);
         assert!(!cfg.flexible_compose_order);
+        assert!(!cfg.compose_choseong_ssang);
         assert_eq!(cfg.toggle_keys.len(), 3);
         assert!(cfg.is_toggle_key(keysym::HANGUL, Modifiers::empty()));
         assert!(cfg.is_toggle_key(keysym::ALT_R, Modifiers::empty()));
@@ -400,10 +426,12 @@ toggle_modifier_on_release = true
         let raw = r#"
 layout = "sebeolsik_390"
 flexible_compose_order = true
+compose_choseong_ssang = true
 "#;
         let cfg = Config::from_toml_str(raw).expect("parse sebeolsik config");
         assert_eq!(cfg.layout, HangulLayout::Sebeolsik390);
         assert!(cfg.flexible_compose_order);
+        assert!(cfg.compose_choseong_ssang);
         let serialized = cfg.to_toml_string().expect("serialize");
         let parsed = Config::from_toml_str(&serialized).expect("re-parse");
         assert_eq!(parsed, cfg);

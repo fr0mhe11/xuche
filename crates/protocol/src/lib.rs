@@ -104,6 +104,12 @@ pub enum InputRequest {
         w: i32,
         h: i32,
     },
+    /// Control-plane query returning live daemon PID, layout, mode, and context count.
+    Status,
+    /// Control-plane request to hot-reload `config.toml` across all active contexts.
+    ReloadConfig,
+    /// Control-plane request asking the daemon to perform a graceful shutdown.
+    Shutdown,
 }
 
 /// Atomic response for a key/flush operation, supporting simultaneous commit
@@ -161,12 +167,29 @@ impl KeyResponse {
     }
 }
 
+/// Snapshot of the running daemon's live state returned by `InputRequest::Status`
+/// and `InputRequest::ReloadConfig`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    pub layout: String,
+    pub mode: InputMode,
+    pub mode_scope: String,
+    pub flexible_compose_order: bool,
+    #[serde(default)]
+    pub compose_choseong_ssang: bool,
+    pub active_contexts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputResponse {
     Ok,
     ContextCreated { id: ContextId },
     Key(KeyResponse),
+    Status(DaemonStatus),
     Error { message: String },
 }
 

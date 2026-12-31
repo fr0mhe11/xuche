@@ -48,7 +48,11 @@ impl HangulEngine {
     }
 
     const fn rules(&self) -> CompositionRules {
-        CompositionRules::for_layout(self.config.layout, self.config.flexible_compose_order)
+        CompositionRules::for_layout(
+            self.config.layout,
+            self.config.flexible_compose_order,
+            self.config.compose_choseong_ssang,
+        )
     }
 
     pub fn config(&self) -> &Config {
@@ -65,6 +69,24 @@ impl HangulEngine {
 
     pub fn preedit(&self) -> String {
         self.composition.preedit()
+    }
+
+    /// Replaces the active configuration in place without losing current input mode.
+    ///
+    /// Flushes any active composition if layout or composition rules changed so
+    /// half-composed state never carries across incompatible automata.
+    pub fn update_config(&mut self, config: Config) -> KeyResponse {
+        self.pending_release_toggle = None;
+        self.held_toggle_key = None;
+        let rules_changed = self.config.layout != config.layout
+            || self.config.flexible_compose_order != config.flexible_compose_order
+            || self.config.compose_choseong_ssang != config.compose_choseong_ssang;
+        self.config = config;
+        if rules_changed {
+            self.flush()
+        } else {
+            KeyResponse::bypass()
+        }
     }
 
     /// Sets the input mode, flushing any active preedit if switching away from Hangul.
@@ -1517,5 +1539,198 @@ mod tests {
             press(&mut flex, keysym::BACKSPACE, Modifiers::empty()).preedit.as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn update_config_switches_layout_flushes_preedit_and_preserves_mode() {
+        use protocol::keycode::*;
+
+        let mut eng = hangul_engine();
+        assert_eq!(eng.mode(), InputMode::Hangul);
+        press_hw(&mut eng, KEY_R, b'r' as u32, Modifiers::empty()); // ㄱ
+        press_hw(&mut eng, KEY_K, b'k' as u32, Modifiers::empty()); // 가
+        assert_eq!(eng.preedit(), "가");
+
+        // Switching to Sebeolsik 390 flushes `가`, keeps Hangul mode, and applies 390 immediately.
+        let new_cfg = Config {
+            layout: config::HangulLayout::Sebeolsik390,
+            flexible_compose_order: true,
+            ..Config::default()
+        };
+        let resp = eng.update_config(new_cfg);
+        assert_eq!(resp, KeyResponse::flush_and_bypass("가".into()));
+        assert_eq!(eng.mode(), InputMode::Hangul);
+        assert!(!eng.has_preedit());
+
+        // Now `KEY_F (ㅏ)` + `KEY_K (ㄱ)` composes `가` via Sebeolsik 390 + flexible order.
+        press_hw(&mut eng, KEY_F, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_K, 0, Modifiers::empty());
+        assert_eq!(eng.flush().commit.as_deref(), Some("가"));
+    }
+
+    #[test]
+    fn dubeolsik_compose_choseong_ssang_opt_in_and_backspace() {
+        use protocol::keycode::*;
+
+        let mut eng = HangulEngine::with_mode(
+            Config {
+                compose_choseong_ssang: true,
+                ..Config::default()
+            },
+            InputMode::Hangul,
+        );
+
+        // All 5 ssang pairs at syllable start + vowel: 까, 따, 빠, 싸, 짜
+        for (kc, expected_ssang, expected_syl) in [
+            (KEY_R, "ㄲ", "까"),
+            (KEY_E, "ㄸ", "따"),
+            (KEY_Q, "ㅃ", "빠"),
+            (KEY_T, "ㅆ", "싸"),
+            (KEY_W, "ㅉ", "짜"),
+        ] {
+            let r1 = press_hw(&mut eng, kc, 0, Modifiers::empty());
+            assert_eq!(r1.commit, None);
+            let r2 = press_hw(&mut eng, kc, 0, Modifiers::empty());
+            assert_eq!(r2.commit, None);
+            assert_eq!(r2.preedit.as_deref(), Some(expected_ssang));
+            let r3 = press_hw(&mut eng, KEY_K, 0, Modifiers::empty()); // ㅏ
+            assert_eq!(r3.commit, None);
+            assert_eq!(r3.preedit.as_deref(), Some(expected_syl));
+            assert_eq!(eng.flush().commit.as_deref(), Some(expected_syl));
+        }
+
+        // Triple tap: ㄱ + ㄱ + ㄱ -> commits ㄲ, preedit ㄱ
+        press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        let r3 = press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        assert_eq!(r3.commit.as_deref(), Some("ㄲ"));
+        assert_eq!(r3.preedit.as_deref(), Some("ㄱ"));
+        eng.flush();
+
+        // BackSpace decomposes 까 -> ㄲ -> ㄱ -> ""
+        press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_K, 0, Modifiers::empty());
+        assert_eq!(eng.preedit(), "까");
+        assert_eq!(
+            press(&mut eng, keysym::BACKSPACE, Modifiers::empty())
+                .preedit
+                .as_deref(),
+            Some("ㄲ")
+        );
+        assert_eq!(
+            press(&mut eng, keysym::BACKSPACE, Modifiers::empty())
+                .preedit
+                .as_deref(),
+            Some("ㄱ")
+        );
+        assert_eq!(
+            press(&mut eng, keysym::BACKSPACE, Modifiers::empty())
+                .preedit
+                .as_deref(),
+            Some("")
+        );
+
+        // `학교` (ㅎ+ㅏ+ㄱ + ㄱ+ㅛ) stays unbroken: jongseong ㄱ + next ㄱ does NOT merge
+        let mut out = String::new();
+        for kc in [KEY_G, KEY_K, KEY_R, KEY_R, KEY_Y] {
+            let r = press_hw(&mut eng, kc, 0, Modifiers::empty());
+            if let Some(c) = r.commit {
+                out.push_str(&c);
+            }
+        }
+        if let Some(c) = eng.flush().commit {
+            out.push_str(&c);
+        }
+        assert_eq!(out, "학교");
+
+        // `안까` (ㅇ+ㅏ+ㄴ + ㄱ+ㄱ+ㅏ): after non-combinable jongseong ㄴ, ㄱ+ㄱ forms ㄲ
+        let mut out2 = String::new();
+        for kc in [KEY_D, KEY_K, KEY_S, KEY_R, KEY_R, KEY_K] {
+            let r = press_hw(&mut eng, kc, 0, Modifiers::empty());
+            if let Some(c) = r.commit {
+                out2.push_str(&c);
+            }
+        }
+        if let Some(c) = eng.flush().commit {
+            out2.push_str(&c);
+        }
+        assert_eq!(out2, "안까");
+
+        // Non-ssang consonants (ㅋ+ㅋ) still commit & repeat normally.
+        press_hw(&mut eng, KEY_Z, 0, Modifiers::empty());
+        let kk = press_hw(&mut eng, KEY_Z, 0, Modifiers::empty());
+        assert_eq!(kk.commit.as_deref(), Some("ㅋ"));
+        assert_eq!(kk.preedit.as_deref(), Some("ㅋ"));
+        eng.flush();
+
+        // Standalone compound consonants without a vowel: ㅂ+ㅅ -> ㅄ, ㄱ+ㅅ -> ㄳ, ㄹ+ㄱ -> ㄺ, ㄴ+ㅎ -> ㄶ
+        for (k1, k2, expected) in [
+            (KEY_Q, KEY_T, "ㅄ"),
+            (KEY_R, KEY_T, "ㄳ"),
+            (KEY_F, KEY_R, "ㄺ"),
+            (KEY_S, KEY_G, "ㄶ"),
+            (KEY_S, KEY_W, "ㄵ"),
+            (KEY_F, KEY_A, "ㄻ"),
+            (KEY_F, KEY_Q, "ㄼ"),
+            (KEY_F, KEY_T, "ㄽ"),
+            (KEY_F, KEY_X, "ㄾ"),
+            (KEY_F, KEY_V, "ㄿ"),
+            (KEY_F, KEY_G, "ㅀ"),
+        ] {
+            let r1 = press_hw(&mut eng, k1, 0, Modifiers::empty());
+            assert_eq!(r1.commit, None);
+            let r2 = press_hw(&mut eng, k2, 0, Modifiers::empty());
+            assert_eq!(r2.commit, None);
+            assert_eq!(r2.preedit.as_deref(), Some(expected));
+            assert_eq!(eng.flush().commit.as_deref(), Some(expected));
+        }
+
+        // Standalone compound + vowel (도깨비불): ㅂ + ㅅ + ㅏ -> commit ㅂ, preedit 사
+        press_hw(&mut eng, KEY_Q, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_T, 0, Modifiers::empty());
+        let v = press_hw(&mut eng, KEY_K, 0, Modifiers::empty());
+        assert_eq!(v.commit.as_deref(), Some("ㅂ"));
+        assert_eq!(v.preedit.as_deref(), Some("사"));
+        assert_eq!(eng.flush().commit.as_deref(), Some("사"));
+
+        // Standalone compound + consonant: ㅂ + ㅅ + ㄱ -> commit ㅄ, preedit ㄱ
+        press_hw(&mut eng, KEY_Q, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_T, 0, Modifiers::empty());
+        let c3 = press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        assert_eq!(c3.commit.as_deref(), Some("ㅄ"));
+        assert_eq!(c3.preedit.as_deref(), Some("ㄱ"));
+        eng.flush();
+
+        // Standalone compound + BackSpace restores choseong so vowel/ssang still compose:
+        // ㅂ + ㅅ -> ㅄ -> BackSpace -> ㅂ -> ㅏ -> 바
+        press_hw(&mut eng, KEY_Q, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_T, 0, Modifiers::empty());
+        assert_eq!(eng.preedit(), "ㅄ");
+        assert_eq!(
+            press(&mut eng, keysym::BACKSPACE, Modifiers::empty())
+                .preedit
+                .as_deref(),
+            Some("ㅂ")
+        );
+        let ba = press_hw(&mut eng, KEY_K, 0, Modifiers::empty());
+        assert_eq!(ba.commit, None);
+        assert_eq!(ba.preedit.as_deref(), Some("바"));
+        eng.flush();
+
+        // Toggling off via update_config restores standard ㄱ + ㄱ -> ㄱㄱ and ㅂ + ㅅ -> ㅂㅅ.
+        press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        let flush_resp = eng.update_config(Config::default());
+        assert_eq!(flush_resp, KeyResponse::flush_and_bypass("ㄱ".into()));
+        press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        let gg = press_hw(&mut eng, KEY_R, 0, Modifiers::empty());
+        assert_eq!(gg.commit.as_deref(), Some("ㄱ"));
+        assert_eq!(gg.preedit.as_deref(), Some("ㄱ"));
+        eng.flush();
+
+        press_hw(&mut eng, KEY_Q, 0, Modifiers::empty());
+        let bs = press_hw(&mut eng, KEY_T, 0, Modifiers::empty());
+        assert_eq!(bs.commit.as_deref(), Some("ㅂ"));
+        assert_eq!(bs.preedit.as_deref(), Some("ㅅ"));
     }
 }
