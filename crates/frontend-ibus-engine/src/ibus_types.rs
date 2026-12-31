@@ -18,13 +18,15 @@ pub const IBUS_LOCK_MASK: u32 = 1 << 1;
 pub const IBUS_CONTROL_MASK: u32 = 1 << 2;
 pub const IBUS_MOD1_MASK: u32 = 1 << 3; // Alt
 pub const IBUS_MOD4_MASK: u32 = 1 << 6; // Super on X11/GDK
+pub const IBUS_FORWARD_MASK: u32 = 1 << 25; // IBUS_IGNORED_MASK / IBUS_FORWARD_MASK
 pub const IBUS_SUPER_MASK: u32 = 1 << 26;
 pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
 
 // IBusPreeditFocusMode for `org.freedesktop.IBus.Engine.UpdatePreeditText` (4th arg).
-// Matches `ibus-hangul`: `COMMIT (1)` lets ibus-daemon/clients commit preedit
-// synchronously at the old cursor position on FocusOut/Reset without dropping
-// or misplacing the final Hangul syllable.
+// Matches `ibus-hangul`: `COMMIT (1)` on active preedit lets ibus-daemon/clients
+// commit synchronously at the old cursor position on FocusOut/Reset; `CLEAR (0)`
+// matches `ibus_engine_update_preedit_text("", 0, FALSE)` when clearing.
+pub const IBUS_ENGINE_PREEDIT_CLEAR: u32 = 0;
 pub const IBUS_ENGINE_PREEDIT_COMMIT: u32 = 1;
 
 // IBusAttribute type/value constants for preedit underline styling.
@@ -37,6 +39,67 @@ pub const IBUS_INPUT_PURPOSE_PIN: u32 = 6;
 
 pub const ENGINE_BUS_NAME: &str = "org.freedesktop.IBus.MyIme";
 pub const ENGINE_NAME: &str = "my-ime";
+
+/// Tracks a key whose initial press was consumed (`handled == true`) by the IME.
+///
+/// On GNOME Wayland (Mutter `ClutterInputMethod` + `wl_keyboard` < v10), when the
+/// initial physical `KeyPress` is consumed (`handled == true`), Mutter drives
+/// compositor-side repeats into `ProcessKeyEvent` but drops subsequent repeat ticks
+/// that return `handled == false` (e.g. holding `BackSpace` after Hangul preedit
+/// becomes empty). Detecting that `handled: true -> false` transition lets the
+/// engine forward each remaining repeat tick via balanced `ForwardKeyEvent` pairs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ConsumedRepeatTracker {
+    held: Option<(u32, u32)>,
+}
+
+impl ConsumedRepeatTracker {
+    pub fn reset(&mut self) {
+        self.held = None;
+    }
+
+    /// Updates state after processing `(keycode, keyval, pressed)` with `handled`.
+    ///
+    /// Returns `true` when an unhandled `Press` repeats the currently held
+    /// IME-consumed key and should be forwarded via `ForwardKeyEvent`.
+    pub fn on_key_result(
+        &mut self,
+        keycode: u32,
+        keyval: u32,
+        pressed: bool,
+        handled: bool,
+    ) -> bool {
+        if !pressed {
+            if self.matches(keycode, keyval) {
+                self.held = None;
+            }
+            return false;
+        }
+
+        if handled {
+            self.held = Some((keycode, keyval));
+            return false;
+        }
+
+        if self.matches(keycode, keyval) {
+            return true;
+        }
+
+        self.held = None;
+        false
+    }
+
+    fn matches(&self, keycode: u32, keyval: u32) -> bool {
+        let Some((held_kc, held_kv)) = self.held else {
+            return false;
+        };
+        if held_kc != 0 && keycode != 0 {
+            held_kc == keycode
+        } else {
+            held_kv == keyval
+        }
+    }
+}
 
 /// Returns `true` when the focused widget requests a password or PIN (must bypass IME).
 pub const fn is_sensitive_purpose(purpose: u32) -> bool {
@@ -151,7 +214,7 @@ pub fn build_ibus_engine_desc() -> zbus::zvariant::Result<Structure<'static>> {
         .add_field("MIT") // 7: s (license)
         .add_field("my-ime") // 8: s (author)
         .add_field("preferences-desktop-keyboard") // 9: s (icon)
-        .add_field("us") // 10: s (layout)
+        .add_field("default") // 10: s (layout; matches ibus-hangul and avoids setxkbmap on Wayland)
         .add_field(99u32) // 11: u (rank)
         .add_field("") // 12: s (hotkeys)
         .add_field("한") // 13: s (symbol)
@@ -199,73 +262,115 @@ pub enum EngineAction {
         /// Unicode character count (`text.chars().count() as u32`).
         cursor_pos: u32,
         visible: bool,
-        /// Always `IBUS_ENGINE_PREEDIT_COMMIT` (`1`).
+        /// `IBUS_ENGINE_PREEDIT_COMMIT` (`1`) when visible, `IBUS_ENGINE_PREEDIT_CLEAR` (`0`) when clearing.
         mode: u32,
     },
     HidePreedit,
 }
 
-/// Translates an atomic `KeyResponse` into the exact ordered sequence of IBus
-/// Engine signals along with the updated `preedit_visible` state.
-///
-/// When clearing an active preedit (`Some("")` while `preedit_visible == true`),
-/// emits an empty invisible `UpdatePreeditText` BEFORE `HidePreeditText` so
-/// `BusInputContext` and clients clear their cached preedit text buffer. Skips
-/// redundant clears when `preedit_visible` is already `false`.
-pub fn plan_engine_actions(resp: &KeyResponse, preedit_visible: bool) -> (Vec<EngineAction>, bool) {
-    let mut actions = Vec::new();
-    let mut next_visible = preedit_visible;
+/// Output of planning IBus Engine signals for a `KeyResponse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedActions {
+    /// Signals emitted synchronously before `ProcessKeyEvent` returns.
+    pub immediate: Vec<EngineAction>,
+    /// Client-visible preedit state immediately after `immediate` signals finish.
+    pub next_preedit: Option<String>,
+    /// Optional identical preedit (`ㄱ` + `ㄱ`) deferred until after `ProcessKeyEvent`
+    /// returns so Mutter flushes `CommitText` in `done #1` and the new identical
+    /// preedit in `done #2`, avoiding Chromium/Electron's single-`done()` drop.
+    pub deferred_preedit: Option<String>,
+}
 
-    if let Some(ref commit) = resp.commit {
-        if !commit.is_empty() {
-            actions.push(EngineAction::Commit(commit.clone()));
-        }
+/// Translates an atomic `KeyResponse` into immediate IBus Engine signals, the
+/// resulting client-visible `last_preedit`, and an optional deferred identical preedit.
+///
+/// For distinct syllable transitions (`ㄱ -> ㄴ`) and flushes (`Space`), emits
+/// `CommitText` + `UpdatePreeditText` synchronously so Mutter coalesces them into
+/// one atomic `zwp_text_input_v3.done()` (zero flicker in Firefox/Zen URL bar).
+/// When committing and immediately starting an identical preedit (`prev_preedit == next`,
+/// e.g. `ㄱ` + `ㄱ`), emits `CommitText` + empty clear synchronously and defers the
+/// new identical `UpdatePreeditText` until after `ProcessKeyEvent` returns (flushed on
+/// the client's `SetCursorLocation`/`SetSurroundingText` ack or a 1-frame fallback).
+pub fn plan_engine_actions(resp: &KeyResponse, prev_preedit: Option<&str>) -> PlannedActions {
+    let mut immediate = Vec::new();
+    let commit_text = resp.commit.as_deref().filter(|s| !s.is_empty());
+
+    if let Some(commit) = commit_text {
+        immediate.push(EngineAction::Commit(commit.to_string()));
     }
 
-    if let Some(ref preedit) = resp.preedit {
-        if preedit.is_empty() {
-            if preedit_visible {
-                actions.push(EngineAction::UpdatePreedit {
+    match resp.preedit.as_deref() {
+        Some("") => {
+            if prev_preedit.is_some() {
+                // Match fcitx5 & ibus-hangul during ProcessKeyEvent (Space/BackSpace):
+                // emit a single empty invisible UpdatePreeditText(mode=CLEAR) without
+                // an extra HidePreeditText signal so Mutter coalesces CommitText + clear
+                // into one atomic zwp_text_input_v3.done().
+                immediate.push(EngineAction::UpdatePreedit {
                     text: String::new(),
                     cursor_pos: 0,
                     visible: false,
-                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                    mode: IBUS_ENGINE_PREEDIT_CLEAR,
                 });
-                actions.push(EngineAction::HidePreedit);
             }
-            next_visible = false;
-        } else {
-            actions.push(EngineAction::UpdatePreedit {
+            PlannedActions {
+                immediate,
+                next_preedit: None,
+                deferred_preedit: None,
+            }
+        }
+        Some(preedit) => {
+            if commit_text.is_some() && prev_preedit == Some(preedit) {
+                immediate.push(EngineAction::UpdatePreedit {
+                    text: String::new(),
+                    cursor_pos: 0,
+                    visible: false,
+                    mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                });
+                return PlannedActions {
+                    immediate,
+                    next_preedit: None,
+                    deferred_preedit: Some(preedit.to_string()),
+                };
+            }
+            immediate.push(EngineAction::UpdatePreedit {
                 cursor_pos: preedit.chars().count() as u32,
-                text: preedit.clone(),
+                text: preedit.to_string(),
                 visible: true,
                 mode: IBUS_ENGINE_PREEDIT_COMMIT,
             });
-            next_visible = true;
+            PlannedActions {
+                immediate,
+                next_preedit: Some(preedit.to_string()),
+                deferred_preedit: None,
+            }
         }
+        None => PlannedActions {
+            immediate,
+            next_preedit: prev_preedit.map(str::to_string),
+            deferred_preedit: None,
+        },
     }
-
-    (actions, next_visible)
 }
 
 /// Plans signals to clear a stale preedit when the daemon disconnects mid-composition
 /// (Fail-Open) or during `FocusOut`/`Reset`/`Disable` silent resets.
-pub fn plan_fail_open_clear(preedit_visible: bool) -> (Vec<EngineAction>, bool) {
-    if preedit_visible {
+pub fn plan_fail_open_clear(prev_preedit: Option<&str>) -> (Vec<EngineAction>, Option<String>) {
+    if prev_preedit.is_some() {
         (
             vec![
                 EngineAction::UpdatePreedit {
                     text: String::new(),
                     cursor_pos: 0,
                     visible: false,
-                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                    mode: IBUS_ENGINE_PREEDIT_CLEAR,
                 },
                 EngineAction::HidePreedit,
             ],
-            false,
+            None,
         )
     } else {
-        (Vec::new(), false)
+        (Vec::new(), None)
     }
 }
 
@@ -278,9 +383,9 @@ pub fn plan_fail_open_clear(preedit_visible: bool) -> (Vec<EngineAction>, bool) 
 /// visible (including after a Fail-Open disconnect).
 pub fn plan_silent_reset_actions(
     _resp: &KeyResponse,
-    preedit_visible: bool,
-) -> (Vec<EngineAction>, bool) {
-    plan_fail_open_clear(preedit_visible)
+    prev_preedit: Option<&str>,
+) -> (Vec<EngineAction>, Option<String>) {
+    plan_fail_open_clear(prev_preedit)
 }
 
 #[cfg(test)]
@@ -410,16 +515,16 @@ mod tests {
 
     #[test]
     fn plan_engine_actions_emits_4_arg_update_preedit_with_mode_commit() {
-        // 도깨비불: simultaneous commit + preedit -> CommitText before UpdatePreeditText(mode=1).
+        // 도깨비불 (distinct preedit): CommitText before UpdatePreeditText (no pre-commit hide flicker).
         let dokkaebibul = KeyResponse {
             handled: true,
             commit: Some("가".into()),
             preedit: Some("나".into()),
         };
         assert_eq!(
-            plan_engine_actions(&dokkaebibul, true),
-            (
-                vec![
+            plan_engine_actions(&dokkaebibul, Some("간")),
+            PlannedActions {
+                immediate: vec![
                     EngineAction::Commit("가".into()),
                     EngineAction::UpdatePreedit {
                         text: "나".into(),
@@ -428,8 +533,33 @@ mod tests {
                         mode: IBUS_ENGINE_PREEDIT_COMMIT,
                     },
                 ],
-                true,
-            )
+                next_preedit: Some("나".into()),
+                deferred_preedit: None,
+            }
+        );
+
+        // Identical commit + preedit (e.g. ㄱ + ㄱ): commits and clears synchronously
+        // so Mutter flushes done #1, then defers the identical new preedit for done #2.
+        let repeated_jamo = KeyResponse {
+            handled: true,
+            commit: Some("ㄱ".into()),
+            preedit: Some("ㄱ".into()),
+        };
+        assert_eq!(
+            plan_engine_actions(&repeated_jamo, Some("ㄱ")),
+            PlannedActions {
+                immediate: vec![
+                    EngineAction::Commit("ㄱ".into()),
+                    EngineAction::UpdatePreedit {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                        mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                    },
+                ],
+                next_preedit: None,
+                deferred_preedit: Some("ㄱ".into()),
+            }
         );
 
         // Multi-char Korean preedit cursor_pos uses char count (2), not UTF-8 byte length (6).
@@ -439,70 +569,85 @@ mod tests {
             preedit: Some("한글".into()),
         };
         assert_eq!(
-            plan_engine_actions(&multi, false),
-            (
-                vec![EngineAction::UpdatePreedit {
+            plan_engine_actions(&multi, None),
+            PlannedActions {
+                immediate: vec![EngineAction::UpdatePreedit {
                     text: "한글".into(),
                     cursor_pos: 2,
                     visible: true,
                     mode: 1,
                 }],
-                true,
-            )
+                next_preedit: Some("한글".into()),
+                deferred_preedit: None,
+            }
         );
 
-        // Flush + bypass while visible: CommitText, empty UpdatePreeditText, then HidePreeditText.
+        // Flush + bypass while visible: CommitText + single empty UpdatePreeditText(mode=0)
+        // matching fcitx5 & ibus-hangul (no trailing HidePreeditText during ProcessKeyEvent).
         let flush = KeyResponse::flush_and_bypass("한".into());
         assert_eq!(
-            plan_engine_actions(&flush, true),
-            (
-                vec![
+            plan_engine_actions(&flush, Some("한")),
+            PlannedActions {
+                immediate: vec![
                     EngineAction::Commit("한".into()),
                     EngineAction::UpdatePreedit {
                         text: String::new(),
                         cursor_pos: 0,
                         visible: false,
-                        mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                        mode: IBUS_ENGINE_PREEDIT_CLEAR,
                     },
-                    EngineAction::HidePreedit,
                 ],
-                false,
-            )
+                next_preedit: None,
+                deferred_preedit: None,
+            }
         );
 
-        // Empty preedit while visible: empty UpdatePreeditText then HidePreeditText.
+        // Empty preedit while visible: single empty UpdatePreeditText(mode=0).
         let clear = KeyResponse {
             handled: true,
             commit: None,
             preedit: Some(String::new()),
         };
         assert_eq!(
-            plan_engine_actions(&clear, true),
-            (
-                vec![
-                    EngineAction::UpdatePreedit {
-                        text: String::new(),
-                        cursor_pos: 0,
-                        visible: false,
-                        mode: IBUS_ENGINE_PREEDIT_COMMIT,
-                    },
-                    EngineAction::HidePreedit,
-                ],
-                false,
-            )
+            plan_engine_actions(&clear, Some("ㄱ")),
+            PlannedActions {
+                immediate: vec![EngineAction::UpdatePreedit {
+                    text: String::new(),
+                    cursor_pos: 0,
+                    visible: false,
+                    mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                }],
+                next_preedit: None,
+                deferred_preedit: None,
+            }
         );
 
         // Empty preedit when already hidden: skip redundant signals.
-        assert_eq!(plan_engine_actions(&clear, false), (Vec::new(), false));
-
-        // Pure bypass: no signals, preserves preedit_visible.
         assert_eq!(
-            plan_engine_actions(&KeyResponse::bypass(), false),
-            (Vec::new(), false)
+            plan_engine_actions(&clear, None),
+            PlannedActions {
+                immediate: Vec::new(),
+                next_preedit: None,
+                deferred_preedit: None,
+            }
+        );
+
+        // Pure bypass: no signals, preserves last_preedit.
+        assert_eq!(
+            plan_engine_actions(&KeyResponse::bypass(), None),
+            PlannedActions {
+                immediate: Vec::new(),
+                next_preedit: None,
+                deferred_preedit: None,
+            }
         );
         assert_eq!(
-            plan_engine_actions(&KeyResponse::bypass(), true),
-            (Vec::new(), true)
+            plan_engine_actions(&KeyResponse::bypass(), Some("가")),
+            PlannedActions {
+                immediate: Vec::new(),
+                next_preedit: Some("가".into()),
+                deferred_preedit: None,
+            }
         );
     }
 
@@ -510,32 +655,67 @@ mod tests {
     fn plan_silent_reset_actions_hides_preedit_without_duplicate_commit() {
         let flush = KeyResponse::flush_and_bypass("한".into());
         assert_eq!(
-            plan_silent_reset_actions(&flush, true),
+            plan_silent_reset_actions(&flush, Some("한")),
             (
                 vec![
                     EngineAction::UpdatePreedit {
                         text: String::new(),
                         cursor_pos: 0,
                         visible: false,
-                        mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                        mode: IBUS_ENGINE_PREEDIT_CLEAR,
                     },
                     EngineAction::HidePreedit,
                 ],
-                false,
+                None,
             )
         );
+        assert_eq!(plan_silent_reset_actions(&flush, None), (Vec::new(), None));
         assert_eq!(
-            plan_silent_reset_actions(&flush, false),
-            (Vec::new(), false)
-        );
-        assert_eq!(
-            plan_silent_reset_actions(&KeyResponse::bypass(), false),
-            (Vec::new(), false)
+            plan_silent_reset_actions(&KeyResponse::bypass(), None),
+            (Vec::new(), None)
         );
         // Fail-Open bypass on FocusOut/Reset while preedit was visible still clears stale preedit.
         assert_eq!(
-            plan_silent_reset_actions(&KeyResponse::bypass(), true),
-            plan_fail_open_clear(true)
+            plan_silent_reset_actions(&KeyResponse::bypass(), Some("한")),
+            plan_fail_open_clear(Some("한"))
         );
+    }
+
+    #[test]
+    fn consumed_repeat_tracker_forwards_only_held_key_after_handled_to_bypass_transition() {
+        let mut tracker = ConsumedRepeatTracker::default();
+
+        // BackSpace pressed with empty preedit (handled=false) -> never forwarded synthetically.
+        assert!(!tracker.on_key_result(14, 0xff08, true, false));
+        assert!(!tracker.on_key_result(14, 0xff08, true, false));
+        assert!(!tracker.on_key_result(14, 0xff08, false, false));
+
+        // "ㅌㅌㅌㅌㅌ가" + hold BackSpace:
+        // Tick 1 (가 -> ㄱ): handled=true -> recorded, not forwarded.
+        assert!(!tracker.on_key_result(14, 0xff08, true, true));
+        // Tick 2 (ㄱ -> ""): handled=true -> still recorded, not forwarded.
+        assert!(!tracker.on_key_result(14, 0xff08, true, true));
+        // Tick 3+ (empty preedit): handled=false while same key held -> forward!
+        assert!(tracker.on_key_result(14, 0xff08, true, false));
+        assert!(tracker.on_key_result(14, 0xff08, true, false));
+        // Physical release clears tracking.
+        assert!(!tracker.on_key_result(14, 0xff08, false, false));
+        assert!(!tracker.on_key_result(14, 0xff08, true, false));
+
+        // Pressing a different unhandled key (e.g. rollover Space) clears tracking without forwarding.
+        assert!(!tracker.on_key_result(19, 0x72, true, true));
+        assert!(!tracker.on_key_result(57, 0x20, true, false));
+        assert!(!tracker.on_key_result(19, 0x72, true, false));
+
+        // Reset clears tracking (FocusOut / Reset / Disable / disconnect).
+        assert!(!tracker.on_key_result(14, 0xff08, true, true));
+        tracker.reset();
+        assert!(!tracker.on_key_result(14, 0xff08, true, false));
+
+        // Releasing Shift before releasing a shifted key matches by hardware keycode.
+        assert!(!tracker.on_key_result(19, b'R' as u32, true, true));
+        assert!(!tracker.on_key_result(42, 0xffe1, false, false)); // Shift_L release doesn't clear
+        assert!(!tracker.on_key_result(19, b'r' as u32, false, false)); // lowercase 'r' release clears
+        assert!(!tracker.on_key_result(19, b'r' as u32, true, false));
     }
 }

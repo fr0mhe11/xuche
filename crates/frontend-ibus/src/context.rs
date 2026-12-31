@@ -14,7 +14,7 @@ use crate::ibus_types::{
     build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_fail_open_clear,
     plan_flush_signals, plan_signals, ContextSignal, IBUS_PREEDIT_COMMIT,
 };
-use crate::log::{log_info, log_warn};
+use crate::log::{log_debug, log_info, log_warn};
 
 /// Shared per-context state owned by both `org.freedesktop.IBus.InputContext`
 /// and `org.freedesktop.IBus.Service` on the same object path.
@@ -30,8 +30,8 @@ pub struct SharedContextState {
     effective_post_process: Arc<AtomicBool>,
     /// Tracks `IBusInputPurpose` from `SetContentType`/`ContentType` to bypass PASSWORD(5)/PIN(6).
     content_purpose: Arc<AtomicU32>,
-    /// Tracks whether a non-empty preedit is currently displayed on the client.
-    preedit_visible: Arc<AtomicBool>,
+    /// Tracks the currently displayed preedit text (`None` when hidden).
+    last_preedit: Arc<AsyncMutex<Option<String>>>,
 }
 
 impl SharedContextState {
@@ -46,7 +46,7 @@ impl SharedContextState {
             client_commit_preedit: Arc::new(AtomicBool::new(false)),
             effective_post_process: Arc::new(AtomicBool::new(false)),
             content_purpose: Arc::new(AtomicU32::new(0)),
-            preedit_visible: Arc::new(AtomicBool::new(false)),
+            last_preedit: Arc::new(AsyncMutex::new(None)),
         }
     }
 
@@ -104,14 +104,14 @@ impl InputContext {
     async fn emit_signals(
         &self,
         emitter: &SignalEmitter<'_>,
-        signals: Vec<ContextSignal>,
+        signals: &[ContextSignal],
     ) -> zbus::fdo::Result<()> {
         let use_with_mode = self.state.client_commit_preedit.load(Ordering::Relaxed);
 
         for sig in signals {
             match sig {
                 ContextSignal::Commit(text) => {
-                    let val = build_ibus_text(&text, false).map_err(|err| {
+                    let val = build_ibus_text(text, false).map_err(|err| {
                         zbus::fdo::Error::Failed(format!("failed to encode CommitText: {err}"))
                     })?;
                     Self::commit_text(emitter, val).await?;
@@ -121,7 +121,7 @@ impl InputContext {
                     cursor_pos,
                     visible,
                 } => {
-                    let val = build_ibus_text(&text, visible).map_err(|err| {
+                    let val = build_ibus_text(text, *visible).map_err(|err| {
                         zbus::fdo::Error::Failed(format!(
                             "failed to encode UpdatePreeditText: {err}"
                         ))
@@ -130,13 +130,13 @@ impl InputContext {
                         Self::update_preedit_text_with_mode(
                             emitter,
                             val,
-                            cursor_pos,
-                            visible,
+                            *cursor_pos,
+                            *visible,
                             IBUS_PREEDIT_COMMIT,
                         )
                         .await?;
                     } else {
-                        Self::update_preedit_text(emitter, val, cursor_pos, visible).await?;
+                        Self::update_preedit_text(emitter, val, *cursor_pos, *visible).await?;
                     }
                 }
                 ContextSignal::HidePreedit => {
@@ -152,36 +152,43 @@ impl InputContext {
         emitter: &SignalEmitter<'_>,
         resp: &KeyResponse,
         daemon_disconnected: bool,
-    ) -> zbus::fdo::Result<()> {
-        let was_visible = self.state.preedit_visible.load(Ordering::Relaxed);
-        let (signals, next_visible) = if daemon_disconnected {
-            plan_fail_open_clear(was_visible)
+    ) -> zbus::fdo::Result<(bool, bool, Vec<ContextSignal>)> {
+        let mut last_preedit = self.state.last_preedit.lock().await;
+        let was_visible = last_preedit.is_some();
+        let (signals, next_preedit) = if daemon_disconnected {
+            plan_fail_open_clear(last_preedit.as_deref())
         } else {
-            plan_signals(resp, was_visible)
+            plan_signals(resp, last_preedit.as_deref())
         };
-        self.emit_signals(emitter, signals).await?;
-        self.state
-            .preedit_visible
-            .store(next_visible, Ordering::Relaxed);
-        Ok(())
+        self.emit_signals(emitter, &signals).await?;
+        let next_visible = next_preedit.is_some();
+        *last_preedit = next_preedit;
+        Ok((was_visible, next_visible, signals))
     }
 
     async fn emit_flush_signals(
         &self,
         emitter: &SignalEmitter<'_>,
         resp: &KeyResponse,
+        reason: &str,
     ) -> zbus::fdo::Result<()> {
         let client_commit = self.state.client_commit_preedit.load(Ordering::Relaxed);
-        let was_visible = self.state.preedit_visible.load(Ordering::Relaxed);
-        let (signals, next_visible) = plan_flush_signals(resp, client_commit, was_visible);
-        self.emit_signals(emitter, signals).await?;
-        self.state
-            .preedit_visible
-            .store(next_visible, Ordering::Relaxed);
+        let mut last_preedit = self.state.last_preedit.lock().await;
+        let was_visible = last_preedit.is_some();
+        let (signals, next_preedit) =
+            plan_flush_signals(resp, client_commit, last_preedit.as_deref());
+        let next_visible = next_preedit.is_some();
+        log_debug!(
+            "{} {reason}: client_commit={client_commit} visible={was_visible}->{next_visible} signals={signals:?}",
+            self.state.path
+        );
+        self.emit_signals(emitter, &signals).await?;
+        *last_preedit = next_preedit;
         Ok(())
     }
 
     async fn update_content_purpose(&self, purpose: u32, emitter: &SignalEmitter<'_>) {
+        log_debug!("{} SetContentType: purpose={purpose}", self.state.path);
         let prev = self.state.content_purpose.swap(purpose, Ordering::Relaxed);
         if !is_sensitive_purpose(prev) && is_sensitive_purpose(purpose) {
             let mut guard = self.state.client.lock().await;
@@ -198,7 +205,9 @@ impl InputContext {
                 }
                 None => KeyResponse::bypass(),
             };
-            let _ = self.emit_flush_signals(emitter, &resp).await;
+            let _ = self
+                .emit_flush_signals(emitter, &resp, "SetContentType")
+                .await;
         }
     }
 }
@@ -215,6 +224,11 @@ impl InputContext {
     ) -> zbus::fdo::Result<bool> {
         // Password (5) and PIN (6) fields MUST always bypass IME processing immediately.
         if self.state.is_sensitive() {
+            let purpose = self.state.content_purpose.load(Ordering::Relaxed);
+            log_debug!(
+                "{} ProcessKeyEvent: bypassed (sensitive purpose={purpose})",
+                self.state.path
+            );
             return Ok(false);
         }
 
@@ -245,13 +259,22 @@ impl InputContext {
         };
 
         // Signals MUST be emitted in order BEFORE ProcessKeyEvent returns `bool`.
-        self.emit_response_signals(&emitter, &resp, daemon_disconnected)
+        let (was_visible, next_visible, signals) = self
+            .emit_response_signals(&emitter, &resp, daemon_disconnected)
             .await?;
+        log_debug!(
+            "{} ProcessKeyEvent: keyval=0x{keyval:x} keycode={keycode} state=0x{state:x} mods={modifiers:?} pressed={pressed} disconnected={daemon_disconnected} -> handled={} commit={:?} preedit={:?} visible={was_visible}->{next_visible} signals={signals:?}",
+            self.state.path,
+            resp.handled,
+            resp.commit,
+            resp.preedit
+        );
         Ok(resp.handled)
     }
 
     #[zbus(name = "FocusIn")]
     async fn focus_in(&self) {
+        log_debug!("{} FocusIn", self.state.path);
         let mut guard = self.state.client.lock().await;
         if let Some(mut client) = guard.take() {
             if let Ok(c) = tokio::task::spawn_blocking(move || {
@@ -271,7 +294,7 @@ impl InputContext {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
         let resp = self.state.focus_out_client().await;
-        self.emit_flush_signals(&emitter, &resp).await?;
+        self.emit_flush_signals(&emitter, &resp, "FocusOut").await?;
         Ok(())
     }
 
@@ -295,7 +318,7 @@ impl InputContext {
             None => KeyResponse::bypass(),
         };
 
-        self.emit_flush_signals(&emitter, &resp).await?;
+        self.emit_flush_signals(&emitter, &resp, "Reset").await?;
         Ok(())
     }
 
@@ -305,7 +328,9 @@ impl InputContext {
     }
 
     #[zbus(name = "SetCapabilities")]
-    async fn set_capabilities(&self, _caps: u32) {}
+    async fn set_capabilities(&self, caps: u32) {
+        log_debug!("{} SetCapabilities: caps=0x{caps:x}", self.state.path);
+    }
 
     #[zbus(name = "SetCursorLocation")]
     async fn set_cursor_location(&self, x: i32, y: i32, w: i32, h: i32) {

@@ -1,8 +1,14 @@
 # Modular Korean IME Architecture (`my-ime`)
 
 ## 1. Core Philosophy & Operational Principles
-- **Thin Client Frontends (1 Protocol = 1 Module):** Protocol frontends contain ZERO Hangul logic. They only translate OS/toolkit events to IPC requests and apply atomic `commit`/`preedit` responses via `client-sdk` (Rust) or `client-sdk-ffi` (C/C++).
-- **Central Daemon (`daemon`):** Single source of truth owning `ContextManager`, pure-Rust Hangul engine instances, configuration, and IPC servers.
+- **Thin Client Frontends (1 Protocol = 1 Independent Module):** Protocol frontends MUST stay as thin as possible—ZERO Hangul, mode, toggle-key, or input-policy logic, and ZERO duplicated policy heuristics across modules.
+  - **What belongs in a frontend (protocol/toolkit boundary ONLY):**
+    1. Event translation (evdev/XKB keycode, keysym, modifiers, cursor rect, password/PIN `content_type` bypass).
+    2. Applying atomic `commit`/`preedit` responses and protocol-specific Fail-Open preedit clearing (e.g., Wayland v1/v2 `preedit_string`, IBus `HidePreedit`, GTK signals, Qt `QInputMethodEvent`, XIM sync queues).
+    3. Normalizing toolkit/protocol artifacts that distort the physical key stream (e.g., dropping synthetic auto-repeat `KeyRelease` in Qt6 `isAutoRepeat()` and X11 identical-timestamp `Release+Press` pairs in XIM) so `engine` sees clean physical Press/Repeat/Release semantics.
+  - **Module independence:** Keep each protocol/DE target decoupled (`frontend-ibus` for non-GNOME standalone IBus vs `frontend-ibus-engine` for GNOME's native `ibus-daemon`) rather than coupling distinct protocol lifecycles to share minor wire boilerplate.
+- **Central Daemon & Engine (`daemon` + `engine`):** Single source of truth owning `ContextManager`, pure-Rust `HangulEngine` instances, configuration, IPC servers, and **all cross-frontend input policies** (Hangul composition, `Global`/`PerContext` mode sync, `toggle_modifier_on_release`, and held toggle-key repeat suppression).
+  - **Placement Rule:** If a rule or fix applies across 2+ frontends, implement it once in `engine`, `daemon`, or `client-sdk`—NEVER copy-paste policy logic into each frontend.
 - **Modular Output Receivers (`output-*`):** Decoupled UI/QoL subscribers consuming `events.sock`:
   - Wayland cursor popups: `input_popup_surface` sharing the `frontend-wayland` connection.
   - GNOME / X11 cursor popups: native IBus lookup/aux text (via `frontend-ibus-engine`), `output-gnome-kimpanel`, or `output-x11-popup`.
@@ -46,10 +52,10 @@ No circular dependencies allowed:
   - `OutputEvent`: `ModeChanged`, `PreeditChanged`, `CandidatesChanged`, `CursorRectChanged`, `FocusChanged`
 
 ## 4. Non-Negotiable Engine & Resilience Rules
-- **Fail-Open:** Disconnected or `>50ms` timeout on `input.sock` MUST immediately return `KeyResponse::bypass()` (`handled: false`) and lazily reconnect.
+- **Fail-Open:** Disconnected or `>50ms` timeout on `input.sock` MUST immediately return `KeyResponse::bypass()` (`handled: false`) and lazily reconnect. On transparent reconnect, `client-sdk` injects `preedit: Some("")` if the daemon response has `preedit: None` to prevent ghost underlines; each frontend also clears stale preedit using its protocol's native mechanism on disconnect.
 - **Shortcut & Non-Hangul Keys:**
-  - Key release (`pressed: false`): bypass (`handled: false`).
-  - Configured toggle keys (`Hangul`, `Alt_R`, `Shift+Space`): flush preedit, toggle `InputMode`, return `handled: true`.
+  - Key release (`pressed: false`): bypass (`handled: false`), except completing a solo modifier release toggle (`toggle_modifier_on_release`, still returning `handled: false` for Press/Release symmetry).
+  - Configured toggle keys (`Hangul`, `Alt_R`, `Shift+Space`): flush preedit, toggle `InputMode`, return `handled: true`. `engine` tracks held non-modifier toggle keys (`held_toggle_key`) so repeated `Press` events while held return `handled: true` without oscillating mode until physical `Release` (or another key/`Reset`/`FocusOut`).
   - Modifier shortcuts (`CTRL`/`ALT`/`SUPER`, excluding toggle keys): flush `commit` + `preedit("")`, ALWAYS return `handled: false` (Bypass).
   - Non-composable keys while composing (`Return`, `Space`, `Tab`, `Escape`, arrows, punctuation): flush `commit` + `preedit("")`, return `handled: false`.
   - `BackSpace` in Hangul mode: jamo-by-jamo decomposition (`handled: true`); empty preedit -> `handled: false`.

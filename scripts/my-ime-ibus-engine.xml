@@ -21,7 +21,7 @@
       <license>MIT</license>
       <author>my-ime</author>
       <icon>preferences-desktop-keyboard</icon>
-      <layout>us</layout>
+      <layout>default</layout>
       <longname>My IME (Korean)</longname>
       <description>Modular Korean Hangul Input Method</description>
       <rank>99</rank>
