@@ -1,162 +1,284 @@
-//! Pure 2-bulsik Hangul syllable state machine.
+//! Unified pure Hangul syllable state machine supporting 2-bulsik and 3-bulsik layouts.
 
-use crate::dubeolsik::JamoInput;
+use config::HangulLayout;
+
 use crate::jamo::{compose_syllable, Choseong, JongSplit, Jongseong, Jungseong};
+use crate::layout::KeyAction;
+
+/// Layout-specific composition rules governing the Hangul automaton.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositionRules {
+    /// 2-bulsik 도깨비불: move trailing jongseong to the next syllable's choseong when a vowel arrives.
+    pub treat_jong_as_cho: bool,
+    /// 3-bulsik doubled choseong composition (`ㄱ + ㄱ -> ㄲ`, etc.).
+    /// MUST stay `false` for 2-bulsik so `ㄱ + ㄱ` commits `ㄱ` and starts a new `ㄱ`.
+    pub compose_cho_ssang: bool,
+    /// 3-bulsik out-of-order syllable composition (모아치기: `ㅏ + ㄱ -> 가`, `ㄱ + $ㄱ + ㅏ -> 각`).
+    pub flexible_order: bool,
+}
+
+impl CompositionRules {
+    pub const fn for_layout(layout: HangulLayout, flexible_compose_order: bool) -> Self {
+        match layout {
+            HangulLayout::Dubeolsik => Self {
+                treat_jong_as_cho: true,
+                compose_cho_ssang: false,
+                flexible_order: false,
+            },
+            HangulLayout::Sebeolsik390 | HangulLayout::SebeolsikFinal => Self {
+                treat_jong_as_cho: false,
+                compose_cho_ssang: true,
+                flexible_order: flexible_compose_order,
+            },
+        }
+    }
+}
 
 /// Active in-progress Hangul syllable.
-///
-/// Using an explicit enum makes invalid 2-bulsik states (such as a lone
-/// jongseong without choseong+jungseong) unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Composition {
-    #[default]
-    Empty,
-    Cho(Choseong),
-    Jung(Jungseong),
-    ChoJung(Choseong, Jungseong),
-    ChoJungJong(Choseong, Jungseong, Jongseong),
+pub struct Composition {
+    cho: Option<Choseong>,
+    jung: Option<Jungseong>,
+    jung_composable: bool,
+    jong: Option<Jongseong>,
 }
 
 impl Composition {
-    pub const fn is_empty(self) -> bool {
-        matches!(self, Self::Empty)
-    }
-
-    pub fn current_char(self) -> Option<char> {
-        match self {
-            Self::Empty => None,
-            Self::Cho(c) => Some(c.compat_jamo()),
-            Self::Jung(v) => Some(v.compat_jamo()),
-            Self::ChoJung(c, v) => Some(compose_syllable(c, v, None)),
-            Self::ChoJungJong(c, v, j) => Some(compose_syllable(c, v, Some(j))),
+    pub const fn empty() -> Self {
+        Self {
+            cho: None,
+            jung: None,
+            jung_composable: false,
+            jong: None,
         }
     }
 
+    pub const fn is_empty(self) -> bool {
+        self.cho.is_none() && self.jung.is_none() && self.jong.is_none()
+    }
+
     pub fn preedit(self) -> String {
-        self.current_char().map_or_else(String::new, |c| c.to_string())
+        match (self.cho, self.jung, self.jong) {
+            (None, None, None) => String::new(),
+            (Some(c), None, None) => c.compat_jamo().to_string(),
+            (None, Some(v), None) => v.compat_jamo().to_string(),
+            (None, None, Some(j)) => j.compat_jamo().to_string(),
+            (Some(c), Some(v), jong) => compose_syllable(c, v, jong).to_string(),
+            // Reachable only in 3-bulsik `flexible_order` (모아치기) intermediate states.
+            // Compatibility jamo avoid tofu boxes on fonts lacking U+115F/U+1160 fillers.
+            (Some(c), None, Some(j)) => {
+                let mut s = String::with_capacity(6);
+                s.push(c.compat_jamo());
+                s.push(j.compat_jamo());
+                s
+            }
+            (None, Some(v), Some(j)) => {
+                let mut s = String::with_capacity(6);
+                s.push(v.compat_jamo());
+                s.push(j.compat_jamo());
+                s
+            }
+        }
     }
 
     /// Commits and clears any active composition, returning the committed text.
     pub fn flush(&mut self) -> Option<String> {
-        let out = self.current_char().map(|c| c.to_string());
-        *self = Self::Empty;
-        out
+        if self.is_empty() {
+            return None;
+        }
+        let out = self.preedit();
+        *self = Self::empty();
+        Some(out)
     }
 
-    /// Feeds one 2-bulsik jamo and returns any newly committed syllable/jamo.
-    pub fn feed(&mut self, input: JamoInput) -> Option<String> {
-        match input {
-            JamoInput::Consonant { cho, jong } => self.feed_consonant(cho, jong),
-            JamoInput::Vowel(jung) => self.feed_vowel(jung),
+    /// Feeds one layout action and returns any newly committed text.
+    pub fn feed(&mut self, action: KeyAction, rules: CompositionRules) -> Option<String> {
+        match action {
+            KeyAction::ChoOrJong { cho, jong } => self.feed_cho_or_jong(cho, jong, rules),
+            KeyAction::Choseong(cho) => self.feed_cho(cho, rules),
+            KeyAction::Jungseong { jung, composable } => self.feed_jung(jung, composable, rules),
+            KeyAction::Jongseong(jong) => self.feed_jong(jong, rules),
+            KeyAction::Literal(ch) => {
+                let mut out = self.flush().unwrap_or_default();
+                out.push(ch);
+                Some(out)
+            }
         }
     }
 
-    fn feed_consonant(&mut self, cho_in: Choseong, jong_in: Option<Jongseong>) -> Option<String> {
-        match *self {
-            Self::Empty => {
-                *self = Self::Cho(cho_in);
-                None
-            }
-            Self::Cho(c) => {
-                *self = Self::Cho(cho_in);
-                Some(c.compat_jamo().to_string())
-            }
-            Self::Jung(v) => {
-                *self = Self::Cho(cho_in);
-                Some(v.compat_jamo().to_string())
-            }
-            Self::ChoJung(c, v) => {
+    /// Handles 2-bulsik dual-role consonants (`ChoOrJong`).
+    fn feed_cho_or_jong(
+        &mut self,
+        cho_in: Choseong,
+        jong_in: Option<Jongseong>,
+        rules: CompositionRules,
+    ) -> Option<String> {
+        match (self.cho, self.jung, self.jong) {
+            (Some(_), Some(_), None) => {
                 if let Some(j) = jong_in {
-                    *self = Self::ChoJungJong(c, v, j);
+                    self.jong = Some(j);
                     None
                 } else {
                     // Consonants like ㄸ/ㅃ/ㅉ cannot be jongseong; commit and start next syllable.
-                    *self = Self::Cho(cho_in);
-                    Some(compose_syllable(c, v, None).to_string())
+                    let committed = self.flush();
+                    self.cho = Some(cho_in);
+                    committed
                 }
             }
-            Self::ChoJungJong(c, v, j) => {
-                if let Some(combined) = jong_in.and_then(|j2| j.try_combine(j2)) {
-                    *self = Self::ChoJungJong(c, v, combined);
+            (Some(_), Some(_), Some(prev_j)) => {
+                if let Some(combined) = jong_in.and_then(|j2| prev_j.try_combine(j2)) {
+                    self.jong = Some(combined);
                     None
                 } else {
-                    *self = Self::Cho(cho_in);
-                    Some(compose_syllable(c, v, Some(j)).to_string())
+                    let committed = self.flush();
+                    self.cho = Some(cho_in);
+                    committed
                 }
             }
+            _ => self.feed_cho(cho_in, rules),
         }
     }
 
-    fn feed_vowel(&mut self, jung_in: Jungseong) -> Option<String> {
-        match *self {
-            Self::Empty => {
-                *self = Self::Jung(jung_in);
-                None
-            }
-            Self::Cho(c) => {
-                *self = Self::ChoJung(c, jung_in);
-                None
-            }
-            Self::Jung(v) => {
-                if let Some(combined) = v.try_combine(jung_in) {
-                    *self = Self::Jung(combined);
-                    None
-                } else {
-                    *self = Self::Jung(jung_in);
-                    Some(v.compat_jamo().to_string())
+    /// Handles a choseong input.
+    fn feed_cho(&mut self, cho_in: Choseong, rules: CompositionRules) -> Option<String> {
+        if let Some(prev_cho) = self.cho {
+            if rules.compose_cho_ssang && self.jung.is_none() && self.jong.is_none() {
+                if let Some(ssang) = prev_cho.try_combine_ssang(cho_in) {
+                    self.cho = Some(ssang);
+                    return None;
                 }
             }
-            Self::ChoJung(c, v) => {
-                if let Some(combined) = v.try_combine(jung_in) {
-                    *self = Self::ChoJung(c, combined);
-                    None
-                } else {
-                    *self = Self::Jung(jung_in);
-                    Some(compose_syllable(c, v, None).to_string())
-                }
-            }
-            Self::ChoJungJong(c, v, j) => {
-                // 도깨비불 현상: move trailing consonant to the new syllable's choseong.
-                match j.split_for_vowel() {
-                    JongSplit::Single(next_cho) => {
-                        *self = Self::ChoJung(next_cho, jung_in);
-                        Some(compose_syllable(c, v, None).to_string())
-                    }
+            let committed = self.flush();
+            self.cho = Some(cho_in);
+            return committed;
+        }
+
+        if self.is_empty() || rules.flexible_order {
+            self.cho = Some(cho_in);
+            None
+        } else {
+            let committed = self.flush();
+            self.cho = Some(cho_in);
+            committed
+        }
+    }
+
+    /// Handles a jungseong (vowel) input.
+    fn feed_jung(
+        &mut self,
+        jung_in: Jungseong,
+        composable_in: bool,
+        rules: CompositionRules,
+    ) -> Option<String> {
+        // 2-bulsik 도깨비불: split trailing jongseong into the next syllable's choseong.
+        if rules.treat_jong_as_cho {
+            if let (Some(c), Some(v), Some(j)) = (self.cho, self.jung, self.jong) {
+                let (committed, next_cho) = match j.split_for_vowel() {
+                    JongSplit::Single(next_cho) => (compose_syllable(c, v, None), next_cho),
                     JongSplit::Compound(rem_jong, next_cho) => {
-                        *self = Self::ChoJung(next_cho, jung_in);
-                        Some(compose_syllable(c, v, Some(rem_jong)).to_string())
+                        (compose_syllable(c, v, Some(rem_jong)), next_cho)
                     }
-                }
+                };
+                *self = Self {
+                    cho: Some(next_cho),
+                    jung: Some(jung_in),
+                    jung_composable: composable_in,
+                    jong: None,
+                };
+                return Some(committed.to_string());
             }
         }
+
+        if let Some(prev_jung) = self.jung {
+            // In 3-bulsik, once a jongseong is already attached to a full syllable,
+            // a new vowel starts a fresh syllable instead of mutating the completed one.
+            let can_try_compound = self.jong.is_none() || rules.flexible_order;
+            if can_try_compound {
+                let combined = if rules.flexible_order {
+                    if self.jung_composable || composable_in {
+                        prev_jung
+                            .try_combine(jung_in)
+                            .or_else(|| jung_in.try_combine(prev_jung))
+                    } else {
+                        None
+                    }
+                } else if self.jung_composable {
+                    prev_jung.try_combine(jung_in)
+                } else {
+                    None
+                };
+
+                if let Some(merged) = combined {
+                    self.jung = Some(merged);
+                    self.jung_composable = false;
+                    return None;
+                }
+            }
+
+            let committed = self.flush();
+            self.jung = Some(jung_in);
+            self.jung_composable = composable_in;
+            return committed;
+        }
+
+        if self.jong.is_some() && !rules.flexible_order {
+            let committed = self.flush();
+            self.jung = Some(jung_in);
+            self.jung_composable = composable_in;
+            return committed;
+        }
+
+        self.jung = Some(jung_in);
+        self.jung_composable = composable_in;
+        None
+    }
+
+    /// Handles a dedicated 3-bulsik jongseong input.
+    fn feed_jong(&mut self, jong_in: Jongseong, rules: CompositionRules) -> Option<String> {
+        if let Some(prev_jong) = self.jong {
+            if let Some(combined) = prev_jong.try_combine(jong_in) {
+                self.jong = Some(combined);
+                return None;
+            }
+            let committed = self.flush();
+            self.jong = Some(jong_in);
+            return committed;
+        }
+
+        if !self.is_empty() && !(self.cho.is_some() && self.jung.is_some()) && !rules.flexible_order
+        {
+            let committed = self.flush();
+            self.jong = Some(jong_in);
+            return committed;
+        }
+
+        self.jong = Some(jong_in);
+        None
     }
 
     /// Decomposes the active syllable by one jamo. Returns `false` if empty.
-    pub fn backspace(&mut self) -> bool {
-        match *self {
-            Self::Empty => false,
-            Self::Cho(_) => {
-                *self = Self::Empty;
-                true
+    pub fn backspace(&mut self, rules: CompositionRules) -> bool {
+        if let Some(j) = self.jong {
+            self.jong = j.decompose_backspace();
+            true
+        } else if let Some(v) = self.jung {
+            if let Some(prev_v) = v.decompose_backspace() {
+                self.jung = Some(prev_v);
+                self.jung_composable = true;
+            } else {
+                self.jung = None;
+                self.jung_composable = false;
             }
-            Self::Jung(v) => {
-                *self = v.decompose_backspace().map_or(Self::Empty, Self::Jung);
-                true
-            }
-            Self::ChoJung(c, v) => {
-                *self = v
-                    .decompose_backspace()
-                    .map_or(Self::Cho(c), |prev_v| Self::ChoJung(c, prev_v));
-                true
-            }
-            Self::ChoJungJong(c, v, j) => {
-                *self = j
-                    .decompose_backspace()
-                    .map_or(Self::ChoJung(c, v), |prev_j| {
-                        Self::ChoJungJong(c, v, prev_j)
-                    });
-                true
-            }
+            true
+        } else if let Some(c) = self.cho {
+            self.cho = if rules.compose_cho_ssang {
+                c.decompose_ssang()
+            } else {
+                None
+            };
+            true
+        } else {
+            false
         }
     }
 }

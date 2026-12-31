@@ -27,6 +27,21 @@ pub enum ConfigError {
 pub enum HangulLayout {
     #[default]
     Dubeolsik,
+    #[serde(
+        rename = "sebeolsik_390",
+        alias = "sebeolsik390",
+        alias = "sebeolsik-3-90",
+        alias = "sebeolsik_3_90",
+        alias = "390"
+    )]
+    Sebeolsik390,
+    #[serde(
+        alias = "sebeolsik-3-91",
+        alias = "sebeolsik_3_91",
+        alias = "sebeolsik_391",
+        alias = "3final"
+    )]
+    SebeolsikFinal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -219,6 +234,9 @@ pub struct Config {
     /// toggle on solo Release instead of Press so shortcuts like `Alt_R+Tab`
     /// and `Alt_R+F4` never conflict with Hangul/Latin switching.
     pub toggle_modifier_on_release: bool,
+    /// When `true` on 3-bulsik layouts, allows out-of-order syllable composition
+    /// (모아치기, e.g. `ㅏ + ㄱ -> 가`, `ㄱ + $ㄱ + ㅏ -> 각`).
+    pub flexible_compose_order: bool,
 }
 
 impl Default for Config {
@@ -229,6 +247,7 @@ impl Default for Config {
             initial_mode: InputMode::Latin,
             toggle_keys: default_toggle_keys(),
             toggle_modifier_on_release: false,
+            flexible_compose_order: false,
         }
     }
 }
@@ -284,6 +303,7 @@ mod tests {
         assert_eq!(cfg.mode_scope, ModeScope::Global);
         assert_eq!(cfg.initial_mode, InputMode::Latin);
         assert!(!cfg.toggle_modifier_on_release);
+        assert!(!cfg.flexible_compose_order);
         assert_eq!(cfg.toggle_keys.len(), 3);
         assert!(cfg.is_toggle_key(keysym::HANGUL, Modifiers::empty()));
         assert!(cfg.is_toggle_key(keysym::ALT_R, Modifiers::empty()));
@@ -357,6 +377,33 @@ toggle_modifier_on_release = true
         assert_eq!(cfg.toggle_keys[1].to_string(), "ISO_Level3_Shift");
         assert_eq!(cfg.toggle_keys[2].to_string(), "ISO_Level3_Shift");
 
+        let serialized = cfg.to_toml_string().expect("serialize");
+        let parsed = Config::from_toml_str(&serialized).expect("re-parse");
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn sebeolsik_layouts_and_flexible_compose_order_parse_and_roundtrip() {
+        for (raw, expected) in [
+            ("layout = \"sebeolsik_390\"", HangulLayout::Sebeolsik390),
+            ("layout = \"sebeolsik-3-90\"", HangulLayout::Sebeolsik390),
+            ("layout = \"390\"", HangulLayout::Sebeolsik390),
+            ("layout = \"sebeolsik_final\"", HangulLayout::SebeolsikFinal),
+            ("layout = \"sebeolsik-3-91\"", HangulLayout::SebeolsikFinal),
+            ("layout = \"3final\"", HangulLayout::SebeolsikFinal),
+        ] {
+            let cfg = Config::from_toml_str(raw).expect("parse sebeolsik layout");
+            assert_eq!(cfg.layout, expected);
+            assert!(!cfg.flexible_compose_order);
+        }
+
+        let raw = r#"
+layout = "sebeolsik_390"
+flexible_compose_order = true
+"#;
+        let cfg = Config::from_toml_str(raw).expect("parse sebeolsik config");
+        assert_eq!(cfg.layout, HangulLayout::Sebeolsik390);
+        assert!(cfg.flexible_compose_order);
         let serialized = cfg.to_toml_string().expect("serialize");
         let parsed = Config::from_toml_str(&serialized).expect("re-parse");
         assert_eq!(parsed, cfg);

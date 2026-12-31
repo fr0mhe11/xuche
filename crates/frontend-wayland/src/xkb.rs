@@ -51,6 +51,25 @@ impl XkbHandler {
     }
 
     #[cfg(test)]
+    pub fn from_rmlvo(layout: &str, variant: &str) -> Option<Self> {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "",
+            layout,
+            variant,
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )?;
+        let state = xkb::State::new(&keymap);
+        Some(Self {
+            context,
+            state: Some(state),
+        })
+    }
+
+    #[cfg(test)]
     pub fn from_keymap_str(keymap_str: &str) -> Option<Self> {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let keymap = xkb::Keymap::new_from_string(
@@ -351,5 +370,174 @@ xkb_keymap {
         assert!(handler.key_repeats(19)); // KEY_R
         assert!(handler.key_repeats(14)); // KEY_BACKSPACE
         assert!(!handler.key_repeats(122)); // KEY_HANGEUL (repeat = No)
+    }
+
+    async fn with_test_daemon<F, Fut>(name: &str, cfg: config::Config, f: F)
+    where
+        F: FnOnce(client_sdk::InputClient) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "my-ime-wayland-xkb-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp socket dir");
+
+        let running = daemon::start_server(&dir, cfg).expect("start daemon");
+        let mut client = client_sdk::InputClient::with_socket_dir(&dir, protocol::ProtocolKind::Wayland);
+        assert!(client.connect().is_ok());
+        assert!(client.focus_in());
+
+        f(client).await;
+
+        running.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn send_translated(
+        xkb: &XkbHandler,
+        client: &mut client_sdk::InputClient,
+        wayland_keycode: u32,
+    ) -> (TranslatedKey, protocol::KeyResponse) {
+        let translated = xkb
+            .translate_key(wayland_keycode, true)
+            .expect("translate Wayland keycode");
+        let resp = client.key_event(
+            translated.keycode,
+            translated.keysym,
+            translated.modifiers,
+            translated.pressed,
+        );
+        (translated, resp)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_xkb_uk_qwerty_with_sebeolsik_390_e2e() {
+        use protocol::keycode::*;
+
+        let Some(mut xkb) = XkbHandler::from_rmlvo("gb", "") else {
+            // Skip gracefully only if host lacks xkeyboard-config data.
+            return;
+        };
+        let shift = xkb.mod_bit(xkb::MOD_NAME_SHIFT).expect("Shift bit");
+
+        let cfg = config::Config {
+            layout: config::HangulLayout::Sebeolsik390,
+            initial_mode: protocol::InputMode::Latin,
+            ..config::Config::default()
+        };
+
+        with_test_daemon("uk-390", cfg, |mut client| async move {
+            // 1. Verify real system `gb` keymap produces UK symbols (`"` on Shift+2, `£` on Shift+3, `@` on Shift+')
+            //    and Latin mode bypasses them intact to the app.
+            xkb.update_mask(shift, 0, 0, 0);
+            let (t2, r2) = send_translated(&xkb, &mut client, KEY_2);
+            assert_eq!(t2.keycode, KEY_2);
+            assert_eq!(t2.keysym, b'"' as u32);
+            assert_eq!(r2, protocol::KeyResponse::bypass());
+
+            let (t3, r3) = send_translated(&xkb, &mut client, KEY_3);
+            assert_eq!(t3.keysym, 0x00a3); // £
+            assert_eq!(r3, protocol::KeyResponse::bypass());
+
+            let (t_apos, r_apos) = send_translated(&xkb, &mut client, KEY_APOSTROPHE);
+            assert_eq!(t_apos.keysym, b'@' as u32);
+            assert_eq!(r_apos, protocol::KeyResponse::bypass());
+
+            // 2. Switch to Hangul mode (Shift+Space) and verify physical 3-bulsik 390 ignores UK symbol swaps.
+            let (_, toggle) = send_translated(&xkb, &mut client, KEY_SPACE);
+            assert_eq!(toggle, protocol::KeyResponse::handled());
+
+            // Physical Shift+2 (UK `"`) -> 3-bulsik 390 `@`; physical Shift+' (UK `@`) -> 3-bulsik 390 `"`.
+            let (_, r_at) = send_translated(&xkb, &mut client, KEY_2);
+            assert_eq!(r_at, protocol::KeyResponse::commit_only("@".into()));
+            let (_, r_quote) = send_translated(&xkb, &mut client, KEY_APOSTROPHE);
+            assert_eq!(r_quote, protocol::KeyResponse::commit_only("\"".into()));
+
+            // Unshifted: `k f s` -> `간`, then UK ISO KEY_102ND (`\`) flushes & bypasses cleanly.
+            xkb.update_mask(0, 0, 0, 0);
+            assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("ㄱ"));
+            assert_eq!(send_translated(&xkb, &mut client, KEY_F).1.preedit.as_deref(), Some("가"));
+            assert_eq!(send_translated(&xkb, &mut client, KEY_S).1.preedit.as_deref(), Some("간"));
+            let (t_iso, r_iso) = send_translated(&xkb, &mut client, KEY_102ND);
+            assert_eq!(t_iso.keysym, b'\\' as u32);
+            assert_eq!(r_iso, protocol::KeyResponse::flush_and_bypass("간".into()));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_xkb_dvorak_and_qwertz_with_hangul_layouts_e2e() {
+        use protocol::keycode::*;
+
+        // 1. US Dvorak + Dubeolsik (`KEY_R`='p', `KEY_K`='t', `KEY_S`='o' -> `간`)
+        if let Some(xkb) = XkbHandler::from_rmlvo("us", "dvorak") {
+            let cfg_dub = config::Config {
+                layout: config::HangulLayout::Dubeolsik,
+                initial_mode: protocol::InputMode::Hangul,
+                ..config::Config::default()
+            };
+            with_test_daemon("dvorak-dub", cfg_dub, |mut client| async move {
+                let (tr, rr) = send_translated(&xkb, &mut client, KEY_R);
+                assert_eq!(tr.keysym, b'p' as u32);
+                assert_eq!(rr.preedit.as_deref(), Some("ㄱ"));
+
+                let (tk, rk) = send_translated(&xkb, &mut client, KEY_K);
+                assert_eq!(tk.keysym, b't' as u32);
+                assert_eq!(rk.preedit.as_deref(), Some("가"));
+
+                let (ts, rs) = send_translated(&xkb, &mut client, KEY_S);
+                assert_eq!(ts.keysym, b'o' as u32);
+                assert_eq!(rs.preedit.as_deref(), Some("간"));
+            })
+            .await;
+        }
+
+        // 2. US Dvorak + Sebeolsik 390 (`KEY_K`='t', `KEY_F`='u', `KEY_S`='o' -> `간`)
+        if let Some(xkb) = XkbHandler::from_rmlvo("us", "dvorak") {
+            let cfg_390 = config::Config {
+                layout: config::HangulLayout::Sebeolsik390,
+                initial_mode: protocol::InputMode::Hangul,
+                ..config::Config::default()
+            };
+            with_test_daemon("dvorak-390", cfg_390, |mut client| async move {
+                let (tk, rk) = send_translated(&xkb, &mut client, KEY_K);
+                assert_eq!(tk.keysym, b't' as u32);
+                assert_eq!(rk.preedit.as_deref(), Some("ㄱ"));
+
+                let (tf, rf) = send_translated(&xkb, &mut client, KEY_F);
+                assert_eq!(tf.keysym, b'u' as u32);
+                assert_eq!(rf.preedit.as_deref(), Some("가"));
+
+                let (ts, rs) = send_translated(&xkb, &mut client, KEY_S);
+                assert_eq!(ts.keysym, b'o' as u32);
+                assert_eq!(rs.preedit.as_deref(), Some("간"));
+            })
+            .await;
+        }
+
+        // 3. German QWERTZ (`KEY_Y`='z', `KEY_Z`='y') + Dubeolsik (`KEY_Y` -> `ㅛ`, `KEY_Z` -> `ㅋ`)
+        if let Some(xkb) = XkbHandler::from_rmlvo("de", "") {
+            let cfg_de = config::Config {
+                layout: config::HangulLayout::Dubeolsik,
+                initial_mode: protocol::InputMode::Hangul,
+                ..config::Config::default()
+            };
+            with_test_daemon("de-dub", cfg_de, |mut client| async move {
+                let (tz, rz) = send_translated(&xkb, &mut client, KEY_Z);
+                assert_eq!(tz.keysym, b'y' as u32);
+                assert_eq!(rz.preedit.as_deref(), Some("ㅋ"));
+
+                let (ty, ry) = send_translated(&xkb, &mut client, KEY_Y);
+                assert_eq!(ty.keysym, b'z' as u32);
+                assert_eq!(ry.preedit.as_deref(), Some("쿄"));
+            })
+            .await;
+        }
     }
 }

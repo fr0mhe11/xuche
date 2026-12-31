@@ -15,3 +15,8 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 xkbcommon = { version = "0.8", features = ["wayland"] }
+
+[dev-dependencies]
+config.workspace = true
+daemon = { path = "../daemon" }
+tokio.workspace = true

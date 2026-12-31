@@ -1,13 +1,14 @@
-//! Pure, deterministic Korean 2-bulsik IME engine with zero OS/IPC dependencies.
+//! Pure, deterministic Korean IME engine (2-bulsik & 3-bulsik) with zero OS/IPC dependencies.
 
 pub mod automaton;
-pub mod dubeolsik;
 pub mod jamo;
+pub mod layout;
 
 use config::Config;
 use protocol::{keysym, InputMode, KeyResponse, Modifiers};
 
-use crate::automaton::Composition;
+use crate::automaton::{Composition, CompositionRules};
+use crate::layout::KeyAction;
 
 /// Deterministic Hangul input engine for a single input context.
 #[derive(Debug, Clone)]
@@ -30,7 +31,7 @@ impl HangulEngine {
         Self {
             config,
             mode,
-            composition: Composition::Empty,
+            composition: Composition::empty(),
             pending_release_toggle: None,
             held_toggle_key: None,
         }
@@ -40,10 +41,14 @@ impl HangulEngine {
         Self {
             config,
             mode,
-            composition: Composition::Empty,
+            composition: Composition::empty(),
             pending_release_toggle: None,
             held_toggle_key: None,
         }
+    }
+
+    const fn rules(&self) -> CompositionRules {
+        CompositionRules::for_layout(self.config.layout, self.config.flexible_compose_order)
     }
 
     pub fn config(&self) -> &Config {
@@ -178,7 +183,7 @@ impl HangulEngine {
 
         // 6. BackSpace decomposes one jamo at a time; empty preedit bypasses.
         if incoming_keysym == keysym::BACKSPACE {
-            if self.composition.backspace() {
+            if self.composition.backspace(self.rules()) {
                 return KeyResponse {
                     handled: true,
                     commit: None,
@@ -188,9 +193,22 @@ impl HangulEngine {
             return KeyResponse::bypass();
         }
 
-        // 7. Standard 2-bulsik Hangul jamo lookup.
-        if let Some(jamo_input) = dubeolsik::lookup(incoming_keysym, modifiers) {
-            let commit = self.composition.feed(jamo_input);
+        // 7. Physical evdev keycode (or synthetic keysym fallback) layout lookup.
+        if let Some(action) = layout::lookup(
+            self.config.layout,
+            keycode,
+            incoming_keysym,
+            modifiers,
+        ) {
+            let had_preedit = !self.composition.is_empty();
+            let commit = self.composition.feed(action, self.rules());
+            if matches!(action, KeyAction::Literal(_)) {
+                return match (had_preedit, commit) {
+                    (true, Some(text)) => KeyResponse::flush_and_handle(text),
+                    (false, Some(text)) => KeyResponse::commit_only(text),
+                    _ => KeyResponse::handled(),
+                };
+            }
             return KeyResponse {
                 handled: true,
                 commit,
@@ -1084,5 +1102,420 @@ mod tests {
             KeyResponse::handled()
         );
         assert_eq!(eng.mode(), InputMode::Hangul);
+    }
+
+    fn sebeolsik_engine(layout: config::HangulLayout, flexible: bool) -> HangulEngine {
+        let cfg = Config {
+            layout,
+            flexible_compose_order: flexible,
+            ..Config::default()
+        };
+        HangulEngine::with_mode(cfg, InputMode::Hangul)
+    }
+
+    fn press_hw(engine: &mut HangulEngine, keycode: u32, keysym: u32, mods: Modifiers) -> KeyResponse {
+        engine.process_key(keycode, keysym, mods, true)
+    }
+
+    fn type_hw_and_flush(engine: &mut HangulEngine, keys: &[(u32, bool)]) -> String {
+        let mut out = String::new();
+        for &(kc, shifted) in keys {
+            let mods = if shifted {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::empty()
+            };
+            let resp = press_hw(engine, kc, 0, mods);
+            assert!(resp.handled, "expected evdev keycode {kc} (shift={shifted}) to be handled");
+            if let Some(c) = resp.commit {
+                out.push_str(&c);
+            }
+        }
+        if let Some(c) = engine.flush().commit {
+            out.push_str(&c);
+        }
+        out
+    }
+
+    #[test]
+    fn sebeolsik_390_basic_sentences_and_no_dokkaebibul() {
+        use protocol::keycode::*;
+
+        let mut eng = sebeolsik_engine(config::HangulLayout::Sebeolsik390, false);
+        // 안(j f s) 녕(h e a) 하(m f) 세(n c) 요(j 4)
+        let hello = type_hw_and_flush(
+            &mut eng,
+            &[
+                (KEY_J, false),
+                (KEY_F, false),
+                (KEY_S, false),
+                (KEY_H, false),
+                (KEY_E, false),
+                (KEY_A, false),
+                (KEY_M, false),
+                (KEY_F, false),
+                (KEY_N, false),
+                (KEY_C, false),
+                (KEY_J, false),
+                (KEY_4, false),
+            ],
+        );
+        assert_eq!(hello, "안녕하세요");
+
+        // 한(m f s) + ㅏ(f): 3-bulsik does NOT steal jongseong into next choseong.
+        assert_eq!(press_hw(&mut eng, KEY_M, 0, Modifiers::empty()).preedit.as_deref(), Some("ㅎ"));
+        assert_eq!(press_hw(&mut eng, KEY_F, 0, Modifiers::empty()).preedit.as_deref(), Some("하"));
+        assert_eq!(press_hw(&mut eng, KEY_S, 0, Modifiers::empty()).preedit.as_deref(), Some("한"));
+        let r = press_hw(&mut eng, KEY_F, 0, Modifiers::empty());
+        assert_eq!(r.commit.as_deref(), Some("한"));
+        assert_eq!(r.preedit.as_deref(), Some("ㅏ"));
+        assert_eq!(eng.flush().commit.as_deref(), Some("ㅏ"));
+    }
+
+    #[test]
+    fn sebeolsik_390_doubled_choseong_and_backspace() {
+        use protocol::keycode::*;
+
+        let mut eng = sebeolsik_engine(config::HangulLayout::Sebeolsik390, false);
+        // 까(k k f) 떠(u u t) 빵(; ; f a) 쌌(n n f 2) 짠(l l f s)
+        let text = type_hw_and_flush(
+            &mut eng,
+            &[
+                (KEY_K, false),
+                (KEY_K, false),
+                (KEY_F, false),
+                (KEY_U, false),
+                (KEY_U, false),
+                (KEY_T, false),
+                (KEY_SEMICOLON, false),
+                (KEY_SEMICOLON, false),
+                (KEY_F, false),
+                (KEY_A, false),
+                (KEY_N, false),
+                (KEY_N, false),
+                (KEY_F, false),
+                (KEY_2, false),
+                (KEY_L, false),
+                (KEY_L, false),
+                (KEY_F, false),
+                (KEY_S, false),
+            ],
+        );
+        assert_eq!(text, "까떠빵쌌짠");
+
+        // BackSpace on 까 decomposes 까 -> ㄲ -> ㄱ -> "" -> bypass.
+        press_hw(&mut eng, KEY_K, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_K, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_F, 0, Modifiers::empty());
+        assert_eq!(eng.preedit(), "까");
+
+        assert_eq!(
+            press(&mut eng, keysym::BACKSPACE, Modifiers::empty()),
+            KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("ㄲ".into()),
+            }
+        );
+        assert_eq!(
+            press(&mut eng, keysym::BACKSPACE, Modifiers::empty()),
+            KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("ㄱ".into()),
+            }
+        );
+        assert_eq!(
+            press(&mut eng, keysym::BACKSPACE, Modifiers::empty()),
+            KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some(String::new()),
+            }
+        );
+        assert_eq!(
+            press(&mut eng, keysym::BACKSPACE, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+
+        // Regression check: 2-bulsik ㄱ+ㄱ MUST NOT merge into ㄲ (commits ㄱ, preedits ㄱ).
+        let mut dub = hangul_engine();
+        let r1 = press_hw(&mut dub, KEY_R, b'r' as u32, Modifiers::empty());
+        assert_eq!(r1.commit, None);
+        assert_eq!(r1.preedit.as_deref(), Some("ㄱ"));
+        let r2 = press_hw(&mut dub, KEY_R, b'r' as u32, Modifiers::empty());
+        assert_eq!(r2.commit.as_deref(), Some("ㄱ"));
+        assert_eq!(r2.preedit.as_deref(), Some("ㄱ"));
+    }
+
+    #[test]
+    fn sebeolsik_390_compound_vowels_and_jongseong() {
+        use protocol::keycode::*;
+
+        let mut eng = sebeolsik_engine(config::HangulLayout::Sebeolsik390, false);
+        // 과(k / f) 괘(k v r) 괴(k / d) 궈(k 9 t) 궤(k b c) 귀(k 9 d) 긔(k g d)
+        let vowels = type_hw_and_flush(
+            &mut eng,
+            &[
+                (KEY_K, false),
+                (KEY_SLASH, false),
+                (KEY_F, false),
+                (KEY_K, false),
+                (KEY_V, false),
+                (KEY_R, false),
+                (KEY_K, false),
+                (KEY_SLASH, false),
+                (KEY_D, false),
+                (KEY_K, false),
+                (KEY_9, false),
+                (KEY_T, false),
+                (KEY_K, false),
+                (KEY_B, false),
+                (KEY_C, false),
+                (KEY_K, false),
+                (KEY_9, false),
+                (KEY_D, false),
+                (KEY_K, false),
+                (KEY_G, false),
+                (KEY_D, false),
+            ],
+        );
+        assert_eq!(vowels, "과괘괴궈궤귀긔");
+
+        // Dedicated compound jongseong (닭: u f S-D) and two-key compound jongseong (앉: j f s S-1).
+        let finals = type_hw_and_flush(
+            &mut eng,
+            &[
+                (KEY_U, false),
+                (KEY_F, false),
+                (KEY_D, true),
+                (KEY_J, false),
+                (KEY_F, false),
+                (KEY_S, false),
+                (KEY_1, true),
+            ],
+        );
+        assert_eq!(finals, "닭앉");
+    }
+
+    #[test]
+    fn sebeolsik_390_literal_layer_and_numpad_bypass() {
+        use protocol::keycode::*;
+
+        let mut eng = sebeolsik_engine(config::HangulLayout::Sebeolsik390, false);
+
+        // Literal with empty preedit emits commit_only (preedit=None).
+        let at = press_hw(&mut eng, KEY_2, b'"' as u32, Modifiers::SHIFT);
+        assert_eq!(at, KeyResponse::commit_only("@".into()));
+
+        // Literal while composing flushes preedit + appends literal atomically.
+        press_hw(&mut eng, KEY_K, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_F, 0, Modifiers::empty());
+        assert_eq!(eng.preedit(), "가");
+        let slash = press_hw(&mut eng, KEY_G, b'G' as u32, Modifiers::SHIFT);
+        assert_eq!(slash, KeyResponse::flush_and_handle("가/".into()));
+        assert!(!eng.has_preedit());
+
+        // Shifted number pad (Shift+J/K/L -> 4/5/6, Shift+N/M/,/. -> 0/1/2/3).
+        let digits = type_hw_and_flush(
+            &mut eng,
+            &[
+                (KEY_J, true),
+                (KEY_K, true),
+                (KEY_L, true),
+                (KEY_N, true),
+                (KEY_M, true),
+                (KEY_COMMA, true),
+                (KEY_DOT, true),
+            ],
+        );
+        assert_eq!(digits, "4560123");
+
+        // Numpad keys flush preedit and bypass cleanly.
+        press_hw(&mut eng, KEY_K, 0, Modifiers::empty());
+        press_hw(&mut eng, KEY_F, 0, Modifiers::empty());
+        let kp = press_hw(&mut eng, KEY_KP4, 0xffb4, Modifiers::empty());
+        assert_eq!(kp, KeyResponse::flush_and_bypass("가".into()));
+
+        // Unshifted comma/period bypass in 390.
+        assert_eq!(
+            press_hw(&mut eng, KEY_COMMA, b',' as u32, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            press_hw(&mut eng, KEY_DOT, b'.' as u32, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+    }
+
+    #[test]
+    fn sebeolsik_final_layout_specifics() {
+        use protocol::keycode::*;
+
+        let mut eng = sebeolsik_engine(config::HangulLayout::SebeolsikFinal, false);
+        // 앉(j f S-E) 앏(j f S-D) 앇(j f S-V) 갂(k f S-1) 얘(j S-G)
+        let text = type_hw_and_flush(
+            &mut eng,
+            &[
+                (KEY_J, false),
+                (KEY_F, false),
+                (KEY_E, true),
+                (KEY_J, false),
+                (KEY_F, false),
+                (KEY_D, true),
+                (KEY_J, false),
+                (KEY_F, false),
+                (KEY_V, true),
+                (KEY_K, false),
+                (KEY_F, false),
+                (KEY_1, true),
+                (KEY_J, false),
+                (KEY_G, true),
+            ],
+        );
+        assert_eq!(text, "앉앏앇갂얘");
+
+        // Final-specific literals: `*`, `※`, `“`, `”`, `·`, `1`, `2`, `3`.
+        let symbols = type_hw_and_flush(
+            &mut eng,
+            &[
+                (KEY_GRAVE, false),
+                (KEY_GRAVE, true),
+                (KEY_7, true),
+                (KEY_8, true),
+                (KEY_APOSTROPHE, true),
+                (KEY_J, true),
+                (KEY_K, true),
+                (KEY_L, true),
+            ],
+        );
+        assert_eq!(symbols, "*※“”·123");
+    }
+
+    #[test]
+    fn physical_keycode_invariance_uk_qwerty_and_dvorak() {
+        use protocol::keycode::*;
+
+        // 1. UK QWERTY + Sebeolsik 390:
+        //    UK sends `"` on Shift+2 and `@` on Shift+' (swapped vs US).
+        let mut uk_eng = sebeolsik_engine(config::HangulLayout::Sebeolsik390, false);
+
+        // In Latin mode, UK keys bypass untouched so OS produces UK `"` and `£`.
+        uk_eng.set_mode(InputMode::Latin);
+        assert_eq!(
+            press_hw(&mut uk_eng, KEY_2, b'"' as u32, Modifiers::SHIFT),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            press_hw(&mut uk_eng, KEY_3, 0x00a3, Modifiers::SHIFT),
+            KeyResponse::bypass()
+        );
+
+        // In Hangul mode, physical keycodes produce canonical 3-bulsik 390 output regardless of UK keysyms.
+        uk_eng.set_mode(InputMode::Hangul);
+        assert_eq!(
+            press_hw(&mut uk_eng, KEY_2, b'"' as u32, Modifiers::SHIFT),
+            KeyResponse::commit_only("@".into())
+        );
+        assert_eq!(
+            press_hw(&mut uk_eng, KEY_APOSTROPHE, b'@' as u32, Modifiers::SHIFT),
+            KeyResponse::commit_only("\"".into())
+        );
+        // Unshifted KEY_APOSTROPHE -> ㅌ, KEY_F -> ㅏ => 타
+        press_hw(&mut uk_eng, KEY_APOSTROPHE, b'\'' as u32, Modifiers::empty());
+        press_hw(&mut uk_eng, KEY_F, b'f' as u32, Modifiers::empty());
+        assert_eq!(uk_eng.flush().commit.as_deref(), Some("타"));
+
+        // UK ISO extra key (KEY_102ND = 86, `\`/`|`) bypasses cleanly.
+        assert_eq!(
+            press_hw(&mut uk_eng, KEY_102ND, b'\\' as u32, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
+
+        // 2. Dvorak + Dubeolsik:
+        //    Physical KEY_R/KEY_K/KEY_S emit Dvorak keysyms `'p'`/`'t'`/`'o'`, yet compose `간`.
+        let mut dvorak_dub = hangul_engine();
+        press_hw(&mut dvorak_dub, KEY_R, b'p' as u32, Modifiers::empty());
+        press_hw(&mut dvorak_dub, KEY_K, b't' as u32, Modifiers::empty());
+        press_hw(&mut dvorak_dub, KEY_S, b'o' as u32, Modifiers::empty());
+        assert_eq!(dvorak_dub.flush().commit.as_deref(), Some("간"));
+
+        // CapsLock on hardware KEY_R (even with uppercase keysym) stays unshifted `ㄱ`.
+        let caps_r = press_hw(&mut dvorak_dub, KEY_R, b'P' as u32, Modifiers::CAPS_LOCK);
+        assert_eq!(caps_r.preedit.as_deref(), Some("ㄱ"));
+        dvorak_dub.flush();
+
+        // 3. Dvorak + Sebeolsik 390:
+        //    Physical KEY_K/KEY_F/KEY_S emit Dvorak keysyms `'t'`/`'u'`/`'o'`, yet compose `간`.
+        let mut dvorak_390 = sebeolsik_engine(config::HangulLayout::Sebeolsik390, false);
+        press_hw(&mut dvorak_390, KEY_K, b't' as u32, Modifiers::empty());
+        press_hw(&mut dvorak_390, KEY_F, b'u' as u32, Modifiers::empty());
+        press_hw(&mut dvorak_390, KEY_S, b'o' as u32, Modifiers::empty());
+        assert_eq!(dvorak_390.flush().commit.as_deref(), Some("간"));
+    }
+
+    #[test]
+    fn sebeolsik_flexible_compose_order_moachigi() {
+        use protocol::keycode::*;
+
+        // Strict order (default false): ㅏ + ㄱ does NOT combine; ㄱ + $ㄱ does NOT combine.
+        let mut strict = sebeolsik_engine(config::HangulLayout::Sebeolsik390, false);
+        press_hw(&mut strict, KEY_F, 0, Modifiers::empty()); // ㅏ
+        let r = press_hw(&mut strict, KEY_K, 0, Modifiers::empty()); // ㄱ
+        assert_eq!(r.commit.as_deref(), Some("ㅏ"));
+        assert_eq!(r.preedit.as_deref(), Some("ㄱ"));
+        let r2 = press_hw(&mut strict, KEY_X, 0, Modifiers::empty()); // $ㄱ
+        assert_eq!(r2.commit.as_deref(), Some("ㄱ"));
+        assert_eq!(r2.preedit.as_deref(), Some("ㄱ"));
+
+        // Flexible order (true): ㅏ + ㄱ -> 가
+        let mut flex = sebeolsik_engine(config::HangulLayout::Sebeolsik390, true);
+        assert_eq!(
+            press_hw(&mut flex, KEY_F, 0, Modifiers::empty()).preedit.as_deref(),
+            Some("ㅏ")
+        );
+        let r = press_hw(&mut flex, KEY_K, 0, Modifiers::empty());
+        assert_eq!(r.commit, None);
+        assert_eq!(r.preedit.as_deref(), Some("가"));
+        assert_eq!(flex.flush().commit.as_deref(), Some("가"));
+
+        // Flexible order: ㄱ + $ㄱ + ㅏ -> 각
+        press_hw(&mut flex, KEY_K, 0, Modifiers::empty()); // ㄱ
+        let mid = press_hw(&mut flex, KEY_X, 0, Modifiers::empty()); // $ㄱ
+        assert_eq!(mid.commit, None);
+        assert_eq!(mid.preedit.as_deref(), Some("ㄱㄱ"));
+        let done = press_hw(&mut flex, KEY_F, 0, Modifiers::empty()); // ㅏ
+        assert_eq!(done.commit, None);
+        assert_eq!(done.preedit.as_deref(), Some("각"));
+        assert_eq!(flex.flush().commit.as_deref(), Some("각"));
+
+        // Flexible order: $ㄱ + ㅏ + ㄱ -> 각
+        press_hw(&mut flex, KEY_X, 0, Modifiers::empty()); // $ㄱ
+        let mid2 = press_hw(&mut flex, KEY_F, 0, Modifiers::empty()); // ㅏ
+        assert_eq!(mid2.commit, None);
+        assert_eq!(mid2.preedit.as_deref(), Some("ㅏㄱ"));
+        let done2 = press_hw(&mut flex, KEY_K, 0, Modifiers::empty()); // ㄱ
+        assert_eq!(done2.commit, None);
+        assert_eq!(done2.preedit.as_deref(), Some("각"));
+        assert_eq!(flex.flush().commit.as_deref(), Some("각"));
+
+        // Flexible order: out-of-order compound vowel ㅏ + ㅗ + ㄱ -> 과
+        press_hw(&mut flex, KEY_F, 0, Modifiers::empty()); // ㅏ
+        press_hw(&mut flex, KEY_SLASH, 0, Modifiers::empty()); // ㅗ -> ㅘ
+        press_hw(&mut flex, KEY_K, 0, Modifiers::empty()); // ㄱ -> 과
+        assert_eq!(flex.flush().commit.as_deref(), Some("과"));
+
+        // BackSpace in intermediate (cho + jong) removes jong first.
+        press_hw(&mut flex, KEY_K, 0, Modifiers::empty());
+        press_hw(&mut flex, KEY_X, 0, Modifiers::empty());
+        assert_eq!(flex.preedit(), "ㄱㄱ");
+        assert_eq!(
+            press(&mut flex, keysym::BACKSPACE, Modifiers::empty()).preedit.as_deref(),
+            Some("ㄱ")
+        );
+        assert_eq!(
+            press(&mut flex, keysym::BACKSPACE, Modifiers::empty()).preedit.as_deref(),
+            Some("")
+        );
     }
 }

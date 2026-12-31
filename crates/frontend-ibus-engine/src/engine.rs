@@ -62,10 +62,27 @@ pub struct SharedEngineState {
 
 impl SharedEngineState {
     pub fn new(path: OwnedObjectPath, batcher: WriteBatcher) -> Self {
+        Self::with_client(path, batcher, InputClient::new(ProtocolKind::Ibus))
+    }
+
+    #[cfg(test)]
+    pub fn new_with_socket_dir(
+        path: OwnedObjectPath,
+        batcher: WriteBatcher,
+        socket_dir: &std::path::Path,
+    ) -> Self {
+        Self::with_client(
+            path,
+            batcher,
+            InputClient::with_socket_dir(socket_dir, ProtocolKind::Ibus),
+        )
+    }
+
+    fn with_client(path: OwnedObjectPath, batcher: WriteBatcher, client: InputClient) -> Self {
         Self {
             path,
             inner: Arc::new(AsyncMutex::new(EngineInner {
-                client: Some(InputClient::new(ProtocolKind::Ibus)),
+                client: Some(client),
                 last_preedit: None,
                 consumed_repeat: ConsumedRepeatTracker::default(),
                 deferred_preedit: None,
@@ -781,5 +798,493 @@ mod tests {
         .expect("build forward key messages");
         assert_eq!(fwd[0].header().signature().to_string_no_parens(), "uuu");
         assert_eq!(fwd[1].header().signature().to_string_no_parens(), "uuu");
+    }
+
+    mod dbus_e2e {
+        use std::collections::HashMap;
+        use std::future::Future;
+        use std::io;
+        use std::os::fd::BorrowedFd;
+        use std::path::PathBuf;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use config::{Config, HangulLayout};
+        use protocol::keycode::*;
+        use protocol::InputMode;
+        use tokio::net::UnixStream;
+        use tokio::sync::mpsc;
+        use zbus::connection::socket::{BoxedSplit, Socket, WriteHalf};
+        use zbus::connection::Builder;
+        use zbus::fdo::ConnectionCredentials;
+        use zbus::message::Type as MessageType;
+        use zbus::zvariant::OwnedValue;
+        use zbus::{Connection, Guid, Message};
+
+        use crate::ibus_types::IBUS_ENGINE_PREEDIT_CLEAR;
+
+        use super::*;
+
+        static DBUS_TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+        const ENGINE_PATH: &str = "/org/freedesktop/IBus/Engine/1";
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum CapturedSignal {
+            RequireSurroundingText,
+            CommitText(String),
+            UpdatePreeditText {
+                text: String,
+                cursor_pos: u32,
+                visible: bool,
+                mode: u32,
+            },
+            HidePreeditText,
+            ForwardKeyEvent {
+                keyval: u32,
+                keycode: u32,
+                state: u32,
+            },
+        }
+
+        #[derive(Debug)]
+        struct RecordingWriteHalf<W> {
+            inner: W,
+            signals_tx: mpsc::UnboundedSender<Message>,
+        }
+
+        impl<W: WriteHalf> WriteHalf for RecordingWriteHalf<W> {
+            fn send_message<'life0, 'life1, 'async_trait>(
+                &'life0 mut self,
+                msg: &'life1 Message,
+            ) -> Pin<Box<dyn Future<Output = zbus::Result<()>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                if msg.message_type() == MessageType::Signal {
+                    let _ = self.signals_tx.send(msg.clone());
+                }
+                self.inner.send_message(msg)
+            }
+
+            fn sendmsg<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+                &'life0 mut self,
+                buffer: &'life1 [u8],
+                fds: &'life2 [BorrowedFd<'life3>],
+            ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                'life3: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.sendmsg(buffer, fds)
+            }
+
+            fn close<'life0, 'async_trait>(
+                &'life0 mut self,
+            ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.close()
+            }
+
+            fn can_pass_unix_fd(&self) -> bool {
+                self.inner.can_pass_unix_fd()
+            }
+
+            fn peer_credentials<'life0, 'async_trait>(
+                &'life0 mut self,
+            ) -> Pin<Box<dyn Future<Output = io::Result<ConnectionCredentials>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.peer_credentials()
+            }
+        }
+
+        fn extract_ibus_text(val: OwnedValue) -> String {
+            let (tag, _attrs, text, _attr_list): (
+                String,
+                HashMap<String, OwnedValue>,
+                String,
+                OwnedValue,
+            ) = val.try_into().expect("valid IBusText (sa{sv}sv)");
+            assert_eq!(tag, "IBusText");
+            text
+        }
+
+        fn decode_signal(msg: Message) -> CapturedSignal {
+            let member = msg
+                .header()
+                .member()
+                .map(|m| m.as_str().to_string())
+                .expect("signal member");
+            match member.as_str() {
+                "RequireSurroundingText" => CapturedSignal::RequireSurroundingText,
+                "HidePreeditText" => CapturedSignal::HidePreeditText,
+                "CommitText" => {
+                    let text_val: OwnedValue = msg.body().deserialize().expect("CommitText body");
+                    CapturedSignal::CommitText(extract_ibus_text(text_val))
+                }
+                "UpdatePreeditText" => {
+                    let (text_val, cursor_pos, visible, mode): (OwnedValue, u32, bool, u32) =
+                        msg.body().deserialize().expect("UpdatePreeditText body");
+                    CapturedSignal::UpdatePreeditText {
+                        text: extract_ibus_text(text_val),
+                        cursor_pos,
+                        visible,
+                        mode,
+                    }
+                }
+                "ForwardKeyEvent" => {
+                    let (keyval, keycode, state): (u32, u32, u32) =
+                        msg.body().deserialize().expect("ForwardKeyEvent body");
+                    CapturedSignal::ForwardKeyEvent {
+                        keyval,
+                        keycode,
+                        state,
+                    }
+                }
+                other => panic!("unexpected IBus Engine signal: {other}"),
+            }
+        }
+
+        struct DbusHarness {
+            dir: PathBuf,
+            daemon_stop: Option<tokio::sync::oneshot::Sender<()>>,
+            daemon_thread: Option<std::thread::JoinHandle<()>>,
+            _server_conn: Connection,
+            client_conn: Connection,
+            signals_rx: mpsc::UnboundedReceiver<Message>,
+        }
+
+        impl DbusHarness {
+            async fn start(name: &str, cfg: Config) -> Self {
+                let id = DBUS_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "my-ime-ibus-dbus-{name}-{}-{id}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).expect("create temp dir");
+
+                // Mirror production: run `daemon` on its own dedicated runtime/thread so
+                // `IBusEngine`'s synchronous `InputClient` IPC never shares a worker thread
+                // with `daemon`'s socket accept/read loop.
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let daemon_dir = dir.clone();
+                let daemon_thread = std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build daemon runtime");
+                    rt.block_on(async move {
+                        let running = daemon::start_server(&daemon_dir, cfg).expect("start daemon");
+                        let _ = ready_tx.send(());
+                        let _ = stop_rx.await;
+                        running.shutdown().await;
+                    });
+                });
+                ready_rx.recv().expect("daemon ready");
+
+                let (server_stream, client_stream) =
+                    UnixStream::pair().expect("create unix stream pair");
+                let (signals_tx, signals_rx) = mpsc::unbounded_channel();
+
+                let path = OwnedObjectPath::try_from(ENGINE_PATH).expect("valid object path");
+                let state = SharedEngineState::new_with_socket_dir(
+                    path.clone(),
+                    WriteBatcher::new(),
+                    &dir,
+                );
+                let engine = IBusEngine::new(state.clone());
+                let service = IBusEngineService::new(state);
+                let guid = Guid::from_static_str("0123456789abcdef0123456789abcdef")
+                    .expect("static dbus guid");
+
+                let (read, write) = server_stream.split().take();
+                let server_socket = BoxedSplit::new(
+                    Box::new(read),
+                    Box::new(RecordingWriteHalf {
+                        inner: write,
+                        signals_tx,
+                    }),
+                );
+                let server_fut = Builder::socket(server_socket)
+                    .server(guid)
+                    .expect("server guid")
+                    .p2p()
+                    .serve_at(path.clone(), engine)
+                    .expect("serve IBusEngine")
+                    .serve_at(path, service)
+                    .expect("serve IBusEngineService")
+                    .build();
+                let client_fut = Builder::unix_stream(client_stream).p2p().build();
+
+                let (server_conn, client_conn) =
+                    tokio::try_join!(server_fut, client_fut).expect("p2p dbus handshake");
+
+                Self {
+                    dir,
+                    daemon_stop: Some(stop_tx),
+                    daemon_thread: Some(daemon_thread),
+                    _server_conn: server_conn,
+                    client_conn,
+                    signals_rx,
+                }
+            }
+
+            async fn call_void(&self, method: &str) {
+                self.client_conn
+                    .call_method(
+                        None::<&str>,
+                        ENGINE_PATH,
+                        Some(IBUS_ENGINE_INTERFACE),
+                        method,
+                        &(),
+                    )
+                    .await
+                    .expect("dbus void method call");
+            }
+
+            async fn process_key(&self, keyval: u32, keycode: u32, state: u32) -> bool {
+                let reply = self
+                    .client_conn
+                    .call_method(
+                        None::<&str>,
+                        ENGINE_PATH,
+                        Some(IBUS_ENGINE_INTERFACE),
+                        "ProcessKeyEvent",
+                        &(keyval, keycode, state),
+                    )
+                    .await
+                    .expect("ProcessKeyEvent call");
+                reply.body().deserialize().expect("ProcessKeyEvent bool")
+            }
+
+            async fn set_content_type(&self, purpose: u32, hints: u32) {
+                self.client_conn
+                    .call_method(
+                        None::<&str>,
+                        ENGINE_PATH,
+                        Some(IBUS_ENGINE_INTERFACE),
+                        "SetContentType",
+                        &(purpose, hints),
+                    )
+                    .await
+                    .expect("SetContentType call");
+            }
+
+            async fn set_surrounding_text(&self, text: &str, cursor_pos: u32, anchor_pos: u32) {
+                let ibus_text = build_ibus_text(text, false).expect("build surrounding text");
+                self.client_conn
+                    .call_method(
+                        None::<&str>,
+                        ENGINE_PATH,
+                        Some(IBUS_ENGINE_INTERFACE),
+                        "SetSurroundingText",
+                        &(ibus_text, cursor_pos, anchor_pos),
+                    )
+                    .await
+                    .expect("SetSurroundingText call");
+            }
+
+            fn take_signals(&mut self) -> Vec<CapturedSignal> {
+                let mut out = Vec::new();
+                while let Ok(msg) = self.signals_rx.try_recv() {
+                    out.push(decode_signal(msg));
+                }
+                out
+            }
+
+            async fn shutdown(mut self) {
+                if let Some(tx) = self.daemon_stop.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(handle) = self.daemon_thread.take() {
+                    let _ = handle.join();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ibus_dbus_e2e_sebeolsik_390_uk_qwerty_and_atomic_literal_signals() {
+            let cfg = Config {
+                layout: HangulLayout::Sebeolsik390,
+                initial_mode: InputMode::Hangul,
+                ..Config::default()
+            };
+            let mut h = DbusHarness::start("390-uk", cfg).await;
+
+            h.call_void("Enable").await;
+            assert_eq!(h.take_signals(), vec![CapturedSignal::RequireSurroundingText]);
+            h.call_void("FocusIn").await;
+
+            // `k` (ㄱ) -> UpdatePreeditText("ㄱ", cursor=1, visible=true, mode=COMMIT)
+            assert!(h.process_key(b'k' as u32, KEY_K, 0).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![CapturedSignal::UpdatePreeditText {
+                    text: "ㄱ".into(),
+                    cursor_pos: 1,
+                    visible: true,
+                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                }]
+            );
+
+            // `f` (ㅏ) -> UpdatePreeditText("가", cursor=1, visible=true, mode=COMMIT)
+            assert!(h.process_key(b'f' as u32, KEY_F, 0).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![CapturedSignal::UpdatePreeditText {
+                    text: "가".into(),
+                    cursor_pos: 1,
+                    visible: true,
+                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                }]
+            );
+
+            // Shift+G (3-bulsik literal `/`) -> atomic [CommitText("가/"), UpdatePreeditText("", 0, false, CLEAR)]
+            assert!(h.process_key(b'G' as u32, KEY_G, 1).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![
+                    CapturedSignal::CommitText("가/".into()),
+                    CapturedSignal::UpdatePreeditText {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                        mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                    },
+                ]
+            );
+
+            // UK QWERTY Shift+2 (`"`) with empty preedit -> ONLY CommitText("@"), no extra preedit clear!
+            assert!(h.process_key(b'"' as u32, KEY_2, 1).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![CapturedSignal::CommitText("@".into())]
+            );
+
+            // PASSWORD content type (purpose=8) bypasses immediately with zero signals.
+            h.set_content_type(8, 0).await;
+            assert!(!h.process_key(b'k' as u32, KEY_K, 0).await);
+            assert!(h.take_signals().is_empty());
+
+            h.shutdown().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ibus_dbus_e2e_dubeolsik_identical_repeat_deferred_preedit_and_dvorak() {
+            let cfg = Config {
+                layout: HangulLayout::Dubeolsik,
+                initial_mode: InputMode::Hangul,
+                ..Config::default()
+            };
+            let mut h = DbusHarness::start("dub-repeat", cfg).await;
+            h.call_void("FocusIn").await;
+
+            // Dvorak keysym `'p'` on physical KEY_R -> 1st `ㄱ`
+            assert!(h.process_key(b'p' as u32, KEY_R, 0).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![CapturedSignal::UpdatePreeditText {
+                    text: "ㄱ".into(),
+                    cursor_pos: 1,
+                    visible: true,
+                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                }]
+            );
+
+            // 2nd identical `ㄱ`: synchronously emits CommitText("ㄱ") + empty clear ONLY;
+            // new identical `ㄱ` preedit is deferred until SetSurroundingText ack!
+            assert!(h.process_key(b'p' as u32, KEY_R, 0).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![
+                    CapturedSignal::CommitText("ㄱ".into()),
+                    CapturedSignal::UpdatePreeditText {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                        mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                    },
+                ]
+            );
+
+            // Client SetSurroundingText ack flushes the deferred identical preedit immediately.
+            h.set_surrounding_text("ㄱ", 1, 1).await;
+            assert_eq!(
+                h.take_signals(),
+                vec![CapturedSignal::UpdatePreeditText {
+                    text: "ㄱ".into(),
+                    cursor_pos: 1,
+                    visible: true,
+                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                }]
+            );
+
+            h.shutdown().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ibus_dbus_e2e_backspace_hold_repeat_emits_forward_key_event_pair() {
+            let cfg = Config {
+                layout: HangulLayout::Sebeolsik390,
+                initial_mode: InputMode::Hangul,
+                ..Config::default()
+            };
+            let mut h = DbusHarness::start("bksp-repeat", cfg).await;
+            h.call_void("FocusIn").await;
+
+            // Compose `ㄱ`, then hold BackSpace past empty preedit.
+            assert!(h.process_key(b'k' as u32, KEY_K, 0).await);
+            let _ = h.take_signals();
+
+            // BackSpace press #1 clears preedit (handled=true).
+            assert!(h.process_key(0xff08, KEY_BACKSPACE, 0).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![CapturedSignal::UpdatePreeditText {
+                    text: String::new(),
+                    cursor_pos: 0,
+                    visible: false,
+                    mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                }]
+            );
+
+            // BackSpace repeat tick #2 transitions handled true->false:
+            // emits balanced ForwardKeyEvent(PRESS+RELEASE) with raw evdev keycode 14.
+            assert!(h.process_key(0xff08, KEY_BACKSPACE, 0).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![
+                    CapturedSignal::ForwardKeyEvent {
+                        keyval: 0xff08,
+                        keycode: KEY_BACKSPACE,
+                        state: IBUS_FORWARD_MASK,
+                    },
+                    CapturedSignal::ForwardKeyEvent {
+                        keyval: 0xff08,
+                        keycode: KEY_BACKSPACE,
+                        state: IBUS_FORWARD_MASK | IBUS_RELEASE_MASK,
+                    },
+                ]
+            );
+
+            // Forwarded BackSpace re-entering ProcessKeyEvent with IBUS_FORWARD_MASK bypasses.
+            assert!(!h.process_key(0xff08, KEY_BACKSPACE, IBUS_FORWARD_MASK).await);
+            assert!(h.take_signals().is_empty());
+
+            h.shutdown().await;
+        }
     }
 }

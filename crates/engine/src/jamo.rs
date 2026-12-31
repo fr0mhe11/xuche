@@ -54,6 +54,30 @@ impl Choseong {
             Self::Hieuh => 'ㅎ',
         }
     }
+
+    /// 3-bulsik doubled choseong composition (`ㄱ+ㄱ -> ㄲ`, etc.).
+    pub const fn try_combine_ssang(self, next: Self) -> Option<Self> {
+        match (self, next) {
+            (Self::Giyeok, Self::Giyeok) => Some(Self::SsangGiyeok),
+            (Self::Digeut, Self::Digeut) => Some(Self::SsangDigeut),
+            (Self::Bieup, Self::Bieup) => Some(Self::SsangBieup),
+            (Self::Siot, Self::Siot) => Some(Self::SsangSiot),
+            (Self::Jieut, Self::Jieut) => Some(Self::SsangJieut),
+            _ => None,
+        }
+    }
+
+    /// Reverses 3-bulsik doubled choseong composition by one jamo on BackSpace.
+    pub const fn decompose_ssang(self) -> Option<Self> {
+        match self {
+            Self::SsangGiyeok => Some(Self::Giyeok),
+            Self::SsangDigeut => Some(Self::Digeut),
+            Self::SsangBieup => Some(Self::Bieup),
+            Self::SsangSiot => Some(Self::Siot),
+            Self::SsangJieut => Some(Self::Jieut),
+            _ => None,
+        }
+    }
 }
 
 /// Unicode Hangul Jungseong (vowels, 21 entries in U+1161 order).
@@ -179,6 +203,39 @@ pub enum JongSplit {
 }
 
 impl Jongseong {
+    /// Hangul Compatibility Jamo (`U+3131..U+314E`) for standalone display/commit.
+    pub const fn compat_jamo(self) -> char {
+        match self {
+            Self::Giyeok => 'ㄱ',
+            Self::SsangGiyeok => 'ㄲ',
+            Self::GiyeokSiot => 'ㄳ',
+            Self::Nieun => 'ㄴ',
+            Self::NieunJieut => 'ㄵ',
+            Self::NieunHieuh => 'ㄶ',
+            Self::Digeut => 'ㄷ',
+            Self::Rieul => 'ㄹ',
+            Self::RieulGiyeok => 'ㄺ',
+            Self::RieulMieum => 'ㄻ',
+            Self::RieulBieup => 'ㄼ',
+            Self::RieulSiot => 'ㄽ',
+            Self::RieulTieut => 'ㄾ',
+            Self::RieulPieup => 'ㄿ',
+            Self::RieulHieuh => 'ㅀ',
+            Self::Mieum => 'ㅁ',
+            Self::Bieup => 'ㅂ',
+            Self::BieupSiot => 'ㅄ',
+            Self::Siot => 'ㅅ',
+            Self::SsangSiot => 'ㅆ',
+            Self::Ieung => 'ㅇ',
+            Self::Jieut => 'ㅈ',
+            Self::Chieut => 'ㅊ',
+            Self::Kieuk => 'ㅋ',
+            Self::Tieut => 'ㅌ',
+            Self::Pieup => 'ㅍ',
+            Self::Hieuh => 'ㅎ',
+        }
+    }
+
     /// Standard 2-bulsik compound jongseong (겹받침, 11 pairs).
     ///
     /// Note: `ㄱ+ㄱ` and `ㅅ+ㅅ` intentionally do NOT merge into `ㄲ`/`ㅆ` in

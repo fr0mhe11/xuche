@@ -12,3 +12,8 @@ client-sdk.workspace = true
 protocol.workspace = true
 tokio = { version = "1", features = ["rt", "macros", "sync", "signal", "time", "net"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+config.workspace = true
+daemon = { path = "../daemon" }
+zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }

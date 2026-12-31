@@ -1,6 +1,7 @@
 //! Pure IPC message schemas, keysym constants, and NDJSON framing helpers.
 
 pub mod codec;
+pub mod keycode;
 pub mod keysym;
 pub mod paths;
 
@@ -148,6 +149,14 @@ impl KeyResponse {
             handled: true,
             commit: Some(committed),
             preedit: Some(String::new()),
+        }
+    }
+
+    pub fn commit_only(committed: String) -> Self {
+        Self {
+            handled: true,
+            commit: Some(committed),
+            preedit: None,
         }
     }
 }
