@@ -283,6 +283,16 @@ impl V2State {
         self.im.commit(self.serial);
     }
 
+    /// Clears any locally tracked preedit on the client (used on Fail-Open daemon disconnect).
+    pub fn clear_stale_preedit(&mut self) {
+        if self.last_preedit.is_empty() {
+            return;
+        }
+        self.im.set_preedit_string(String::new(), -1, -1);
+        self.im.commit(self.serial);
+        self.last_preedit.clear();
+    }
+
     /// Forwards a bypassed key via `zwp_virtual_keyboard_v1` using the ORIGINAL
     /// Wayland keycode (without `+ 8`).
     pub fn forward_key(&self, time: u32, wayland_keycode: u32, raw_state: u32) {
@@ -402,6 +412,18 @@ mod tests {
         let tr5 = pending.take(true, true);
         assert_eq!(
             tr5,
+            DoneTransition {
+                should_deactivate: false,
+                should_activate: false,
+                next_sensitive: false,
+            }
+        );
+
+        // 5. Plain active-state Done (e.g. surrounding_text update while holding BackSpace)
+        // MUST NOT report should_deactivate so RepeatController is never interrupted.
+        let tr6 = pending.take(true, false);
+        assert_eq!(
+            tr6,
             DoneTransition {
                 should_deactivate: false,
                 should_activate: false,

@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use client_sdk::InputClient;
-use protocol::ProtocolKind;
+use protocol::{KeyResponse, ProtocolKind};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard};
@@ -39,7 +39,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboar
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
 use crate::log::{log_error, log_info, log_warn};
-use crate::repeat::{should_repeat_response, RepeatController, RepeatTick};
+use crate::repeat::{plan_key_repeat, RepeatAction, RepeatController, RepeatTick};
 use crate::v1::V1State;
 use crate::v2::V2State;
 use crate::xkb::XkbHandler;
@@ -188,36 +188,29 @@ impl AppState {
         }
     }
 
-    /// Cancels any active key repeat and emits a balancing `KeyState::Released`
-    /// if a previous repeat tick had already emitted a synthetic bypassed `Pressed`.
+    /// Cancels any active local repeat timer and emits a balancing `KeyState::Released`
+    /// if a bypassed repeat tick left an outstanding synthetic `Pressed`.
     fn cancel_repeat(&mut self) {
-        if let Some(rel) = self.repeat.cancel(Instant::now()) {
+        if let Some(rel) = self.repeat.cancel() {
             self.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
         }
     }
 
     fn handle_key_event(&mut self, time: u32, wayland_keycode: u32, key_state: WEnum<KeyState>) {
         let raw_state = u32::from(key_state);
-        // KeyState::Pressed = 1, KeyState::Repeated = 2 (in newer wl_keyboard versions).
-        let is_compositor_repeat = raw_state == 2;
-        let pressed = matches!(key_state, WEnum::Value(KeyState::Pressed)) || is_compositor_repeat;
-        // Never forward raw KeyState::Repeated(2) to v1 context.key or v2 virtual_keyboard_v1
-        // (which only accept Released=0 / Pressed=1).
-        let forward_state = if is_compositor_repeat {
-            KeyState::Pressed as u32
-        } else {
-            raw_state
-        };
+        // KeyState::Pressed = 1, KeyState::Repeated = 2 (wl_keyboard v10+).
+        // Forward `raw_state` (0/1/2) verbatim when bypassed (matching `reference/kime`).
+        let pressed = is_key_pressed(raw_state);
 
         if !pressed {
             self.repeat.on_release(wayland_keycode);
         }
 
-        if !self.is_active() || self.is_sensitive() {
+        if !self.is_active() {
             if pressed {
                 self.cancel_repeat();
             }
-            self.forward_bypass_key(time, wayland_keycode, forward_state);
+            self.forward_bypass_key(time, wayland_keycode, raw_state);
             return;
         }
 
@@ -225,52 +218,72 @@ impl AppState {
             if pressed {
                 self.cancel_repeat();
             }
-            self.forward_bypass_key(time, wayland_keycode, forward_state);
+            self.forward_bypass_key(time, wayland_keycode, raw_state);
             return;
         };
 
-        let resp = self.client.key_event(
-            translated.keycode,
-            translated.keysym,
-            translated.modifiers,
-            translated.pressed,
-        );
+        let sensitive = self.is_sensitive();
+        // Security invariant: in password/PIN/hidden-text fields, NEVER send key
+        // events to `my-ime-daemon`; treat as `KeyResponse::bypass()` and forward
+        // `raw_state` verbatim without starting local repeat.
+        let (resp, daemon_disconnected) = resolve_key_response(sensitive, || {
+            let resp = self.client.key_event(
+                translated.keycode,
+                translated.keysym,
+                translated.modifiers,
+                translated.pressed,
+            );
+            // Clear stale preedit ONLY on actual daemon disconnect (Fail-Open),
+            // never on normal modifier-only bypasses (e.g. Shift for ㄲ).
+            (resp, !self.client.is_connected())
+        });
 
         match self.backend {
             ActiveBackend::V1(ref mut v1) => {
-                v1.apply_response(&resp);
+                if !sensitive {
+                    if daemon_disconnected {
+                        v1.clear_stale_preedit();
+                    } else {
+                        v1.apply_response(&resp);
+                    }
+                }
                 if !resp.handled {
-                    v1.forward_key(time, wayland_keycode, forward_state);
+                    v1.forward_key(time, wayland_keycode, raw_state);
                 }
             }
             ActiveBackend::V2(ref mut v2) => {
-                v2.apply_response(&resp);
+                if !sensitive {
+                    if daemon_disconnected {
+                        v2.clear_stale_preedit();
+                    } else {
+                        v2.apply_response(&resp);
+                    }
+                }
                 if !resp.handled {
-                    v2.forward_key(time, wayland_keycode, forward_state);
+                    v2.forward_key(time, wayland_keycode, raw_state);
                 }
             }
             ActiveBackend::None => {}
         }
 
         if pressed {
-            if !is_compositor_repeat {
-                if should_repeat_response(&resp) && self.xkb.key_repeats(wayland_keycode) {
+            match plan_key_repeat(&resp, raw_state, self.xkb.key_repeats(wayland_keycode)) {
+                RepeatAction::StartHandled => {
                     if let Some(rel) =
                         self.repeat
                             .on_handled_press(wayland_keycode, time, Instant::now())
                     {
                         self.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
                     }
-                } else {
+                }
+                RepeatAction::Cancel => {
                     self.cancel_repeat();
                 }
-            } else if !should_repeat_response(&resp) {
-                self.cancel_repeat();
             }
         }
     }
 
-    /// Processes a client-side repeat timer tick for a held key.
+    /// Processes a client-side repeat timer tick for a held IME-consumed key.
     fn handle_repeat_tick(&mut self, tick: RepeatTick) {
         if !self.is_active() || self.is_sensitive() {
             self.cancel_repeat();
@@ -288,22 +301,35 @@ impl AppState {
             translated.modifiers,
             true,
         );
+        let daemon_disconnected = !self.client.is_connected();
 
         match self.backend {
-            ActiveBackend::V1(ref mut v1) => v1.apply_response(&resp),
-            ActiveBackend::V2(ref mut v2) => v2.apply_response(&resp),
+            ActiveBackend::V1(ref mut v1) => {
+                if daemon_disconnected {
+                    v1.clear_stale_preedit();
+                } else {
+                    v1.apply_response(&resp);
+                }
+            }
+            ActiveBackend::V2(ref mut v2) => {
+                if daemon_disconnected {
+                    v2.clear_stale_preedit();
+                } else {
+                    v2.apply_response(&resp);
+                }
+            }
             ActiveBackend::None => {}
         }
 
         if !resp.handled {
-            // Engine stopped consuming repeats (e.g. BackSpace emptied preedit):
-            // forward synthetic Release+Press using original Wayland keycode (no +8)
-            // so the app deletes one character per tick instead of stalling.
-            if tick.was_bypassed {
+            // Engine stopped consuming repeats (e.g. BackSpace finished 닭→달→다→ㄷ→""
+            // and hit empty preedit): keep local timer running; emit Pressed(1) on
+            // the first bypassed tick and Released(0) -> Pressed(1) on every subsequent
+            // tick until physical Release or Deactivate (matching `reference/kime`).
+            if self.repeat.on_bypassed_tick(tick.time) {
                 self.forward_bypass_key(tick.time, tick.keycode, KeyState::Released as u32);
             }
             self.forward_bypass_key(tick.time, tick.keycode, KeyState::Pressed as u32);
-            self.repeat.mark_bypassed();
         }
     }
 
@@ -371,7 +397,7 @@ impl Dispatch<WlRegistry, ()> for AppState {
 impl Dispatch<WlSeat, ()> for AppState {
     fn event(
         _state: &mut Self,
-        _proxy: &WlSeat,
+        _seat: &WlSeat,
         _event: wl_seat::Event,
         _data: &(),
         _conn: &Connection,
@@ -465,7 +491,9 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for AppState {
                 }
             }
             zwp_input_method_context_v1::Event::Reset => {
-                state.cancel_repeat();
+                // Do NOT cancel key repeat here: KWin sends Reset ~2ms after an app
+                // deletes a character on BackSpace/Arrow, which would kill key repeat
+                // before the repeat delay elapses (matching `reference/kime`).
                 if let ActiveBackend::V1(ref mut v1) = state.backend {
                     v1.on_reset(&mut state.client);
                 }
@@ -527,7 +555,8 @@ impl Dispatch<WlKeyboard, ()> for AppState {
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                if let Some(rel) = state.repeat.set_info(rate, delay, Instant::now()) {
+                log_info!("v1: RepeatInfo rate={rate}/s delay={delay}ms");
+                if let Some(rel) = state.repeat.set_info(rate, delay) {
                     state.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
                 }
             }
@@ -622,12 +651,31 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for AppState {
                 }
             }
             zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
-                if let Some(rel) = state.repeat.set_info(rate, delay, Instant::now()) {
+                log_info!("v2: RepeatInfo rate={rate}/s delay={delay}ms");
+                if let Some(rel) = state.repeat.set_info(rate, delay) {
                     state.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Returns `true` for physical `Pressed` (1) and compositor `Repeated` (2).
+const fn is_key_pressed(raw_state: u32) -> bool {
+    raw_state == KeyState::Pressed as u32 || raw_state == 2
+}
+
+/// Resolves `(KeyResponse, daemon_disconnected)` for an active key event while
+/// guaranteeing `call_daemon` is NEVER invoked in sensitive (password/PIN) mode.
+fn resolve_key_response<F>(sensitive: bool, call_daemon: F) -> (KeyResponse, bool)
+where
+    F: FnOnce() -> (KeyResponse, bool),
+{
+    if sensitive {
+        (KeyResponse::bypass(), false)
+    } else {
+        call_daemon()
     }
 }
 
@@ -757,4 +805,182 @@ fn main() -> ExitCode {
 
     log_info!("my-ime-wayland exiting cleanly");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repeat::PendingRelease;
+
+    const MINIMAL_KEYMAP: &str = r#"
+xkb_keymap {
+    xkb_keycodes "test" {
+        minimum = 8;
+        maximum = 255;
+        <BKSP> = 22;
+        <AC01> = 38;
+        <LFSH> = 50;
+    };
+    xkb_types "test" {
+        type "ONE_LEVEL" {
+            modifiers = none;
+            level_name[Level1] = "Any";
+        };
+    };
+    xkb_compatibility "test" {};
+    xkb_symbols "test" {
+        key <BKSP> { [ BackSpace ] };
+        key <AC01> { [ a ] };
+        key <LFSH> { [ Shift_L ] };
+        modifier_map Shift { <LFSH> };
+    };
+};
+"#;
+
+    #[test]
+    fn grab_repeat_info_zero_disables_local_timer_and_nonzero_enables() {
+        let mut repeat = RepeatController::new();
+        let t0 = Instant::now();
+
+        // KWin v10 focused client sends Grab RepeatInfo(rate=0, delay=600) -> local timer disabled.
+        assert_eq!(repeat.set_info(0, 600), None);
+        assert_eq!(repeat.on_handled_press(14, 1000, t0), None);
+        assert_eq!(repeat.time_until_next(t0), None);
+        assert_eq!(repeat.poll_due(t0 + Duration::from_secs(2)), None);
+
+        // Switching to a < v10 client sends Grab RepeatInfo(rate=25, delay=600) -> local timer active.
+        assert_eq!(repeat.set_info(25, 600), None);
+        assert_eq!(repeat.on_handled_press(14, 2000, t0), None);
+        assert_eq!(repeat.time_until_next(t0), Some(Duration::from_millis(600)));
+
+        let tick1 = repeat
+            .poll_due(t0 + Duration::from_millis(600))
+            .expect("first repeat tick at 600ms");
+        assert_eq!(tick1.keycode, 14);
+
+        let tick2 = repeat
+            .poll_due(t0 + Duration::from_millis(640))
+            .expect("second repeat tick at 640ms (25/s)");
+        assert_eq!(tick2.keycode, 14);
+    }
+
+    #[test]
+    fn raw_state_repeated_two_is_treated_as_pressed_forwarded_verbatim_and_never_starts_local_timer()
+    {
+        let xkb = XkbHandler::from_keymap_str(MINIMAL_KEYMAP).expect("compile test keymap");
+        let bksp_kc = 14u32;
+
+        // State classification: Released(0) -> false, Pressed(1) -> true, Repeated(2) -> true.
+        assert!(!is_key_pressed(u32::from(WEnum::Value(KeyState::Released))));
+        assert!(is_key_pressed(u32::from(WEnum::Value(KeyState::Pressed))));
+        let repeated_enum: WEnum<KeyState> = WEnum::Value(KeyState::Repeated);
+        let raw_repeated = u32::from(repeated_enum);
+        assert_eq!(raw_repeated, 2);
+        assert!(is_key_pressed(raw_repeated));
+
+        // Password/sensitive bypass: 0 daemon calls, raw_state=2 preserved verbatim, no local timer.
+        let mut daemon_calls = 0usize;
+        let (resp, disconnected) = resolve_key_response(true, || {
+            daemon_calls += 1;
+            (KeyResponse::handled(), false)
+        });
+        assert_eq!(daemon_calls, 0);
+        assert_eq!(resp, KeyResponse::bypass());
+        assert!(!disconnected);
+        assert_eq!(
+            plan_key_repeat(&resp, raw_repeated, xkb.key_repeats(bksp_kc)),
+            RepeatAction::Cancel
+        );
+
+        // Even when daemon consumes Repeated(2) (e.g. Hangul on v10 client), local timer stays off.
+        let handled = KeyResponse {
+            handled: true,
+            commit: None,
+            preedit: Some("달".into()),
+        };
+        assert_eq!(
+            plan_key_repeat(&handled, raw_repeated, xkb.key_repeats(bksp_kc)),
+            RepeatAction::Cancel
+        );
+
+        // Non-sensitive path still invokes daemon normally.
+        let (normal_resp, _) = resolve_key_response(false, || {
+            daemon_calls += 1;
+            (KeyResponse::handled(), false)
+        });
+        assert_eq!(daemon_calls, 1);
+        assert_eq!(normal_resp, KeyResponse::handled());
+    }
+
+    #[test]
+    fn hangul_backspace_transitions_from_handled_to_bypassed_release_press_ticks() {
+        let mut repeat = RepeatController::new();
+        let t0 = Instant::now();
+        repeat.set_info(25, 600); // 40ms interval, 600ms delay
+
+        let bksp_kc = 14u32;
+        // Initial Pressed(1) decomposes 닭 -> 달 (handled=true, preedit="달").
+        assert_eq!(
+            plan_key_repeat(
+                &KeyResponse {
+                    handled: true,
+                    commit: None,
+                    preedit: Some("달".into()),
+                },
+                KeyState::Pressed as u32,
+                true,
+            ),
+            RepeatAction::StartHandled
+        );
+        assert_eq!(repeat.on_handled_press(bksp_kc, 100, t0), None);
+
+        // Ticks 1..=3 decompose 달 -> 다 -> ㄷ -> "" (handled=true).
+        for step in 0..3u64 {
+            let now = t0 + Duration::from_millis(600 + step * 40);
+            let tick = repeat.poll_due(now).expect("handled decompose tick");
+            assert_eq!(tick.keycode, bksp_kc);
+        }
+
+        // Tick 4: preedit empty -> handled=false -> emit Pressed(1) once, keep timer running!
+        let mut forwarded_states = Vec::new();
+        let t4 = t0 + Duration::from_millis(600 + 3 * 40);
+        let tick4 = repeat.poll_due(t4).expect("first bypassed tick");
+        if repeat.on_bypassed_tick(tick4.time) {
+            forwarded_states.push(KeyState::Released as u32);
+        }
+        forwarded_states.push(KeyState::Pressed as u32);
+        assert_eq!(forwarded_states, vec![KeyState::Pressed as u32]);
+        assert_eq!(repeat.time_until_next(t4), Some(Duration::from_millis(40)));
+
+        // Ticks 5 & 6: emit Released(0) -> Pressed(1) on every tick.
+        for step in 4..6u64 {
+            let now = t0 + Duration::from_millis(600 + step * 40);
+            let tick = repeat.poll_due(now).expect("subsequent bypassed tick");
+            if repeat.on_bypassed_tick(tick.time) {
+                forwarded_states.push(KeyState::Released as u32);
+            }
+            forwarded_states.push(KeyState::Pressed as u32);
+        }
+        assert_eq!(
+            forwarded_states,
+            vec![
+                KeyState::Pressed as u32,
+                KeyState::Released as u32,
+                KeyState::Pressed as u32,
+                KeyState::Released as u32,
+                KeyState::Pressed as u32,
+            ]
+        );
+
+        // Deactivate while repeat_bypassed == true emits balancing Released(0).
+        let expected_time = 100 + (600 + 5 * 40);
+        assert_eq!(
+            repeat.cancel(),
+            Some(PendingRelease {
+                keycode: bksp_kc,
+                time: expected_time,
+            })
+        );
+        assert_eq!(repeat.time_until_next(t0 + Duration::from_secs(2)), None);
+    }
 }

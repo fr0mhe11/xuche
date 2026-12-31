@@ -171,6 +171,18 @@ impl V1State {
         }
     }
 
+    /// Clears any locally tracked preedit on the client (used on Fail-Open daemon disconnect).
+    pub fn clear_stale_preedit(&mut self) {
+        if self.last_preedit.is_empty() {
+            return;
+        }
+        if let Some(ref ctx) = self.context {
+            ctx.preedit_cursor(0);
+            ctx.preedit_string(self.serial, String::new(), String::new());
+        }
+        self.last_preedit.clear();
+    }
+
     /// Forwards a bypassed key using the ORIGINAL Wayland keycode (without `+ 8`).
     pub fn forward_key(&self, time: u32, wayland_keycode: u32, raw_state: u32) {
         if let Some(ref ctx) = self.context {
