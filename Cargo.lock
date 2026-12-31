@@ -280,6 +280,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "frontend-ibus-engine"
+version = "0.1.0"
+dependencies = [
+ "client-sdk",
+ "protocol",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "frontend-wayland"
 version = "0.1.0"
 dependencies = [

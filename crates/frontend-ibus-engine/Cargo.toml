@@ -1,0 +1,14 @@
+[package]
+name = "frontend-ibus-engine"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "my-ime-ibus-engine"
+path = "src/main.rs"
+
+[dependencies]
+client-sdk.workspace = true
+protocol.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

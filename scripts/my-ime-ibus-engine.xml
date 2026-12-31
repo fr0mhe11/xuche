@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  GNOME / IBus component registration template for `my-ime-ibus-engine`.
+  Copy to `/usr/share/ibus/component/my-ime.xml` (adjusting <exec> to your
+  installed binary path) and run `ibus write-cache && ibus restart` to register
+  in GNOME Settings -> Keyboard -> Input Sources.
+-->
+<component>
+  <name>org.freedesktop.IBus.MyIme</name>
+  <description>Modular Korean Hangul Input Method</description>
+  <exec>/usr/local/bin/my-ime-ibus-engine --ibus</exec>
+  <version>0.1.0</version>
+  <author>my-ime</author>
+  <license>MIT</license>
+  <homepage>https://github.com/my-ime/my-ime</homepage>
+  <textdomain>my-ime</textdomain>
+  <engines>
+    <engine>
+      <name>my-ime</name>
+      <language>ko</language>
+      <license>MIT</license>
+      <author>my-ime</author>
+      <icon>preferences-desktop-keyboard</icon>
+      <layout>us</layout>
+      <longname>My IME (Korean)</longname>
+      <description>Modular Korean Hangul Input Method</description>
+      <rank>99</rank>
+      <symbol>한</symbol>
+    </engine>
+  </engines>
+</component>
