@@ -25,5 +25,6 @@ private:
 
     MyImeClient *client_ = nullptr;
     QPointer<QObject> focus_object_;
+    bool has_focus_object_ = false;
     QString current_preedit_;
 };

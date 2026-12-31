@@ -22,7 +22,10 @@ pub const IBUS_SUPER_MASK: u32 = 1 << 26;
 pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
 
 // IBusPreeditFocusMode for `org.freedesktop.IBus.Engine.UpdatePreeditText` (4th arg).
-pub const IBUS_ENGINE_PREEDIT_CLEAR: u32 = 0;
+// Matches `ibus-hangul`: `COMMIT (1)` lets ibus-daemon/clients commit preedit
+// synchronously at the old cursor position on FocusOut/Reset without dropping
+// or misplacing the final Hangul syllable.
+pub const IBUS_ENGINE_PREEDIT_COMMIT: u32 = 1;
 
 // IBusAttribute type/value constants for preedit underline styling.
 pub const IBUS_ATTR_TYPE_UNDERLINE: u32 = 1;
@@ -196,7 +199,7 @@ pub enum EngineAction {
         /// Unicode character count (`text.chars().count() as u32`).
         cursor_pos: u32,
         visible: bool,
-        /// Always `IBUS_ENGINE_PREEDIT_CLEAR` (`0`).
+        /// Always `IBUS_ENGINE_PREEDIT_COMMIT` (`1`).
         mode: u32,
     },
     HidePreedit,
@@ -220,12 +223,26 @@ pub fn plan_engine_actions(resp: &KeyResponse) -> Vec<EngineAction> {
                 cursor_pos: preedit.chars().count() as u32,
                 text: preedit.clone(),
                 visible: true,
-                mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                mode: IBUS_ENGINE_PREEDIT_COMMIT,
             });
         }
     }
 
     actions
+}
+
+/// Plans signals for `FocusOut` / `Reset` / `Disable` silent resets.
+///
+/// Because `UpdatePreeditText` uses `IBUS_ENGINE_PREEDIT_COMMIT (1)`, `ibus-daemon`
+/// and the client have already committed the live preedit before notifying the
+/// engine. Re-emitting `CommitText` here would double-commit, so only `HidePreedit`
+/// is emitted when an active preedit was flushed.
+pub fn plan_silent_reset_actions(resp: &KeyResponse) -> Vec<EngineAction> {
+    if resp.preedit.is_some() {
+        vec![EngineAction::HidePreedit]
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -354,8 +371,8 @@ mod tests {
     }
 
     #[test]
-    fn plan_engine_actions_emits_4_arg_update_preedit_with_mode_clear() {
-        // 도깨비불: simultaneous commit + preedit -> CommitText before UpdatePreeditText(mode=0).
+    fn plan_engine_actions_emits_4_arg_update_preedit_with_mode_commit() {
+        // 도깨비불: simultaneous commit + preedit -> CommitText before UpdatePreeditText(mode=1).
         let dokkaebibul = KeyResponse {
             handled: true,
             commit: Some("가".into()),
@@ -369,7 +386,7 @@ mod tests {
                     text: "나".into(),
                     cursor_pos: 1,
                     visible: true,
-                    mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
                 },
             ]
         );
@@ -386,7 +403,7 @@ mod tests {
                 text: "한글".into(),
                 cursor_pos: 2,
                 visible: true,
-                mode: 0,
+                mode: 1,
             }]
         );
 
@@ -407,5 +424,15 @@ mod tests {
 
         // Pure bypass: no signals.
         assert!(plan_engine_actions(&KeyResponse::bypass()).is_empty());
+    }
+
+    #[test]
+    fn plan_silent_reset_actions_hides_preedit_without_duplicate_commit() {
+        let flush = KeyResponse::flush_and_bypass("한".into());
+        assert_eq!(
+            plan_silent_reset_actions(&flush),
+            vec![EngineAction::HidePreedit]
+        );
+        assert!(plan_silent_reset_actions(&KeyResponse::bypass()).is_empty());
     }
 }

@@ -21,6 +21,18 @@ pub const IBUS_PREEDIT_COMMIT: u32 = 1;
 pub const IBUS_ATTR_TYPE_UNDERLINE: u32 = 1;
 pub const IBUS_ATTR_UNDERLINE_SINGLE: u32 = 1;
 
+// IBusInputPurpose values that must always bypass IME composition.
+pub const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 5;
+pub const IBUS_INPUT_PURPOSE_PIN: u32 = 6;
+
+/// Returns `true` when the focused widget requests a password or PIN (must bypass IME).
+pub const fn is_sensitive_purpose(purpose: u32) -> bool {
+    matches!(
+        purpose,
+        IBUS_INPUT_PURPOSE_PASSWORD | IBUS_INPUT_PURPOSE_PIN
+    )
+}
+
 /// Translates an IBus `state` bitmask into `(protocol::Modifiers, pressed)`.
 ///
 /// `IBUS_RELEASE_MASK` (`1 << 30`) indicates a key-release event (`pressed = false`).
@@ -153,6 +165,24 @@ pub fn plan_signals(resp: &KeyResponse) -> Vec<ContextSignal> {
     }
 
     signals
+}
+
+/// Plans D-Bus signals for `FocusOut` / `Reset` flush responses.
+///
+/// When `client_commit_preedit` is enabled (GTK3 `im-ibus.so`), the client
+/// already auto-commits the preedit locally because we send `IBUS_PREEDIT_COMMIT`.
+/// Emitting `CommitText` again here would double-commit, so only `HidePreedit`
+/// is emitted when an active preedit was flushed.
+pub fn plan_flush_signals(resp: &KeyResponse, client_commit_preedit: bool) -> Vec<ContextSignal> {
+    if client_commit_preedit {
+        if resp.preedit.is_some() {
+            vec![ContextSignal::HidePreedit]
+        } else {
+            Vec::new()
+        }
+    } else {
+        plan_signals(resp)
+    }
 }
 
 #[cfg(test)]
@@ -307,5 +337,29 @@ mod tests {
 
         // Pure bypass: no signals.
         assert!(plan_signals(&KeyResponse::bypass()).is_empty());
+    }
+
+    #[test]
+    fn sensitive_content_purpose_detection() {
+        assert!(!is_sensitive_purpose(0));
+        assert!(is_sensitive_purpose(IBUS_INPUT_PURPOSE_PASSWORD));
+        assert!(is_sensitive_purpose(IBUS_INPUT_PURPOSE_PIN));
+        assert!(!is_sensitive_purpose(7));
+        assert!(!is_sensitive_purpose(9));
+    }
+
+    #[test]
+    fn plan_flush_signals_suppresses_commit_when_client_commit_preedit_enabled() {
+        let flush = KeyResponse::flush_and_bypass("한".into());
+        // With ClientCommitPreedit=true, client already committed preedit; hide only.
+        assert_eq!(plan_flush_signals(&flush, true), vec![ContextSignal::HidePreedit]);
+        // With ClientCommitPreedit=false, server commits and hides.
+        assert_eq!(
+            plan_flush_signals(&flush, false),
+            vec![ContextSignal::Commit("한".into()), ContextSignal::HidePreedit]
+        );
+        // Empty bypass emits nothing in both modes.
+        assert!(plan_flush_signals(&KeyResponse::bypass(), true).is_empty());
+        assert!(plan_flush_signals(&KeyResponse::bypass(), false).is_empty());
     }
 }

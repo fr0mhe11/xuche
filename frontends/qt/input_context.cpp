@@ -74,10 +74,14 @@ bool objectAcceptsInputMethod(QObject *target, bool cachedAccepted) {
     QCoreApplication::sendEvent(target, &query);
 
     const auto hints = static_cast<Qt::InputMethodHints>(query.value(Qt::ImHints).toInt());
-    if (hints.testFlag(Qt::ImhHiddenText) || hints.testFlag(Qt::ImhSensitiveData)) {
+    if (hints.testFlag(Qt::ImhHiddenText)) {
         return false;
     }
-    return cachedAccepted || query.value(Qt::ImEnabled).toBool();
+    const QVariant enabled = query.value(Qt::ImEnabled);
+    if (enabled.isValid()) {
+        return enabled.toBool();
+    }
+    return cachedAccepted;
 }
 
 } // namespace
@@ -148,9 +152,9 @@ void MyImeInputContext::reset() {
     if (client_ == nullptr) {
         return;
     }
-    QObject *target = QGuiApplication::focusObject();
+    QObject *target = focus_object_.data();
     if (target == nullptr) {
-        target = focus_object_.data();
+        target = QGuiApplication::focusObject();
     }
     MyImeKeyResponse resp = my_ime_client_reset(client_);
     (void)applyResponse(target, resp);
@@ -207,15 +211,18 @@ bool MyImeInputContext::filterEvent(const QEvent *event) {
     }
 
     QPointer<QObject> targetGuard(target);
-    if (target != focus_object_.data()) {
-        setFocusObject(target);
+    if (!objectAcceptsInputMethod(targetGuard.data(), inputMethodAccepted())) {
+        if (has_focus_object_) {
+            setFocusObject(nullptr);
+        }
+        return false;
+    }
+
+    if (!has_focus_object_ || target != focus_object_.data()) {
+        setFocusObject(targetGuard.data());
         if (targetGuard.isNull()) {
             return false;
         }
-    }
-
-    if (!objectAcceptsInputMethod(targetGuard.data(), inputMethodAccepted())) {
-        return false;
     }
 
     const auto *keyEvent = static_cast<const QKeyEvent *>(event);
@@ -230,20 +237,36 @@ bool MyImeInputContext::filterEvent(const QEvent *event) {
 }
 
 void MyImeInputContext::setFocusObject(QObject *object) {
-    if (focus_object_.data() == object) {
+    const bool accepts =
+        (object != nullptr) && objectAcceptsInputMethod(object, inputMethodAccepted());
+    QObject *nextTarget = accepts ? object : nullptr;
+
+    if (has_focus_object_ && !focus_object_.isNull() && focus_object_.data() == nextTarget) {
+        return;
+    }
+    if (!has_focus_object_ && nextTarget == nullptr) {
         return;
     }
 
-    if (!focus_object_.isNull() && client_ != nullptr) {
+    if (has_focus_object_ && client_ != nullptr) {
         MyImeKeyResponse resp = my_ime_client_focus_out(client_);
-        (void)applyResponse(focus_object_.data(), resp);
+        if (!focus_object_.isNull()) {
+            (void)applyResponse(focus_object_.data(), resp);
+        } else {
+            // Previous widget was destroyed before setFocusObject(); still drop
+            // daemon preedit so it cannot leak into the next focused widget.
+            my_ime_key_response_free(&resp);
+            current_preedit_.clear();
+        }
+        has_focus_object_ = false;
     } else {
         current_preedit_.clear();
     }
 
-    focus_object_ = object;
+    focus_object_ = nextTarget;
 
     if (!focus_object_.isNull() && client_ != nullptr) {
+        has_focus_object_ = true;
         my_ime_client_focus_in(client_);
     }
 }

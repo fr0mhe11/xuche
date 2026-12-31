@@ -15,7 +15,8 @@ use zbus::zvariant::{OwnedObjectPath, Value};
 use zbus::{interface, ObjectServer};
 
 use crate::ibus_types::{
-    build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_engine_actions, EngineAction,
+    build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_engine_actions,
+    plan_silent_reset_actions, EngineAction,
 };
 use crate::log::{log_info, log_warn};
 
@@ -66,12 +67,12 @@ impl IBusEngine {
         Self { state }
     }
 
-    async fn emit_response_signals(
+    async fn emit_actions(
         &self,
         emitter: &SignalEmitter<'_>,
-        resp: &KeyResponse,
+        actions: Vec<EngineAction>,
     ) -> zbus::fdo::Result<()> {
-        for action in plan_engine_actions(resp) {
+        for action in actions {
             match action {
                 EngineAction::Commit(text) => {
                     let val = build_ibus_text(&text, false).map_err(|err| {
@@ -100,7 +101,15 @@ impl IBusEngine {
         Ok(())
     }
 
-    async fn flush_reset(&self, emitter: &SignalEmitter<'_>) -> zbus::fdo::Result<()> {
+    async fn emit_response_signals(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        resp: &KeyResponse,
+    ) -> zbus::fdo::Result<()> {
+        self.emit_actions(emitter, plan_engine_actions(resp)).await
+    }
+
+    async fn silent_reset(&self, emitter: &SignalEmitter<'_>) -> zbus::fdo::Result<()> {
         let mut guard = self.state.client.lock().await;
         let resp = match guard.take() {
             Some(mut client) => {
@@ -116,7 +125,8 @@ impl IBusEngine {
             None => KeyResponse::bypass(),
         };
 
-        self.emit_response_signals(emitter, &resp).await
+        self.emit_actions(emitter, plan_silent_reset_actions(&resp))
+            .await
     }
 }
 
@@ -202,7 +212,8 @@ impl IBusEngine {
             None => KeyResponse::bypass(),
         };
 
-        self.emit_response_signals(&emitter, &resp).await
+        self.emit_actions(&emitter, plan_silent_reset_actions(&resp))
+            .await
     }
 
     #[zbus(name = "Reset")]
@@ -210,7 +221,7 @@ impl IBusEngine {
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        self.flush_reset(&emitter).await
+        self.silent_reset(&emitter).await
     }
 
     #[zbus(name = "Enable")]
@@ -224,7 +235,7 @@ impl IBusEngine {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
         self.state.content_purpose.store(0, Ordering::Relaxed);
-        self.flush_reset(&emitter).await?;
+        self.silent_reset(&emitter).await?;
         log_info!("disabled IBus Engine {}", self.state.path);
         Ok(())
     }
@@ -248,8 +259,16 @@ impl IBusEngine {
     }
 
     #[zbus(name = "SetContentType")]
-    async fn set_content_type(&self, purpose: u32, _hints: u32) {
-        self.state.content_purpose.store(purpose, Ordering::Relaxed);
+    async fn set_content_type(
+        &self,
+        purpose: u32,
+        _hints: u32,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) {
+        let prev = self.state.content_purpose.swap(purpose, Ordering::Relaxed);
+        if !is_sensitive_purpose(prev) && is_sensitive_purpose(purpose) {
+            let _ = self.silent_reset(&emitter).await;
+        }
     }
 
     #[zbus(name = "SetSurroundingText")]

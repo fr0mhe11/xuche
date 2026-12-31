@@ -21,6 +21,13 @@ typedef struct _MyImeGtkContextClass {
     GtkIMContextClass parent_class;
 } MyImeGtkContextClass;
 
+/* Returns true when the focused widget requests a password or PIN (must bypass IME). */
+static inline gboolean my_ime_gtk_is_sensitive_purpose(GtkIMContext *context) {
+    GtkInputPurpose purpose = GTK_INPUT_PURPOSE_FREE_FORM;
+    g_object_get(context, "input-purpose", &purpose, NULL);
+    return (purpose == GTK_INPUT_PURPOSE_PASSWORD || purpose == GTK_INPUT_PURPOSE_PIN);
+}
+
 /* XKB/GDK hardware keycodes are evdev + 8; normalize back to evdev range. */
 static inline uint32_t my_ime_normalize_keycode(guint16 hardware_keycode) {
     return hardware_keycode >= 8u ? (uint32_t)(hardware_keycode - 8u) : (uint32_t)hardware_keycode;

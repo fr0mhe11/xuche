@@ -51,6 +51,14 @@ pub struct RepeatTick {
     pub was_bypassed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BypassedRelease {
+    /// Original Wayland keycode (WITHOUT `+ 8`).
+    pub keycode: u32,
+    /// Synthetic Wayland timestamp (`press_time + elapsed_ms`).
+    pub time: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ActiveRepeat {
     keycode: u32,
@@ -73,26 +81,44 @@ impl RepeatController {
     }
 
     /// Updates compositor-provided repeat info (`rate <= 0` disables repeat).
-    pub fn set_info(&mut self, rate: i32, delay: i32) {
+    ///
+    /// If disabling repeat cancels a key that already transitioned to bypassed
+    /// forwarding, returns a synthetic `BypassedRelease` so callers can emit a
+    /// balancing `KeyState::Released`.
+    pub fn set_info(&mut self, rate: i32, delay: i32, now: Instant) -> Option<BypassedRelease> {
         if rate <= 0 {
             self.info = RepeatInfo {
                 rate: 0,
                 delay_ms: delay.max(0) as u32,
             };
-            self.active = None;
+            self.cancel(now)
         } else {
             self.info = RepeatInfo {
                 rate: rate as u32,
                 delay_ms: delay.max(0) as u32,
             };
+            None
         }
     }
 
     /// Starts (or restarts) repeat tracking for a newly handled key press.
-    pub fn on_handled_press(&mut self, keycode: u32, wayland_time: u32, now: Instant) {
+    ///
+    /// If a different previously bypassed repeating key was still active,
+    /// returns its balancing `BypassedRelease`.
+    pub fn on_handled_press(
+        &mut self,
+        keycode: u32,
+        wayland_time: u32,
+        now: Instant,
+    ) -> Option<BypassedRelease> {
+        let prev_release = if self.active.is_some_and(|a| a.keycode != keycode) {
+            self.cancel(now)
+        } else {
+            None
+        };
         if self.info.rate == 0 {
             self.active = None;
-            return;
+            return prev_release;
         }
         let delay = Duration::from_millis(u64::from(self.info.delay_ms));
         self.active = Some(ActiveRepeat {
@@ -102,6 +128,7 @@ impl RepeatController {
             next_deadline: now + delay,
             bypassed: false,
         });
+        prev_release
     }
 
     /// Cancels repeat if `keycode` is the currently repeating key.
@@ -112,8 +139,21 @@ impl RepeatController {
     }
 
     /// Unconditionally cancels any active repeat (on deactivate, reset, or non-repeatable press).
-    pub fn cancel(&mut self) {
-        self.active = None;
+    ///
+    /// Returns a `BypassedRelease` if the cancelled key had already emitted a
+    /// synthetic bypassed `Pressed` event that needs a balancing `Released` event.
+    pub fn cancel(&mut self, now: Instant) -> Option<BypassedRelease> {
+        let active = self.active.take()?;
+        if !active.bypassed {
+            return None;
+        }
+        let elapsed_ms = now
+            .saturating_duration_since(active.pressed_at)
+            .as_millis() as u32;
+        Some(BypassedRelease {
+            keycode: active.keycode,
+            time: active.wayland_time.wrapping_add(elapsed_ms),
+        })
     }
 
     /// Marks the currently repeating key as having transitioned to bypassed forwarding.
@@ -183,13 +223,13 @@ mod tests {
     #[test]
     fn initial_delay_then_interval_cadence() {
         let mut ctrl = RepeatController::new();
-        ctrl.set_info(25, 400); // 40ms interval, 400ms delay
-
         let t0 = Instant::now();
+        ctrl.set_info(25, 400, t0); // 40ms interval, 400ms delay
+
         assert_eq!(ctrl.time_until_next(t0), None);
         assert_eq!(ctrl.poll_due(t0), None);
 
-        ctrl.on_handled_press(19, 1000, t0);
+        assert_eq!(ctrl.on_handled_press(19, 1000, t0), None);
         assert_eq!(ctrl.time_until_next(t0), Some(Duration::from_millis(400)));
         assert_eq!(ctrl.poll_due(t0 + Duration::from_millis(399)), None);
 
@@ -223,7 +263,7 @@ mod tests {
         ctrl.on_handled_press(19, 10, t0);
         assert!(ctrl.time_until_next(t0).is_some());
 
-        ctrl.set_info(0, 400);
+        assert_eq!(ctrl.set_info(0, 400, t0), None);
         assert_eq!(ctrl.time_until_next(t0), None);
 
         ctrl.on_handled_press(19, 20, t0);
@@ -244,15 +284,15 @@ mod tests {
         assert_eq!(ctrl.time_until_next(t0), None);
 
         ctrl.on_handled_press(14, 200, t0);
-        ctrl.cancel();
+        assert_eq!(ctrl.cancel(t0), None);
         assert_eq!(ctrl.time_until_next(t0), None);
     }
 
     #[test]
     fn mark_bypassed_sets_was_bypassed_on_subsequent_ticks() {
         let mut ctrl = RepeatController::new();
-        ctrl.set_info(20, 100); // 50ms interval, 100ms delay
         let t0 = Instant::now();
+        ctrl.set_info(20, 100, t0); // 50ms interval, 100ms delay
         ctrl.on_handled_press(14, 500, t0);
 
         let tick1 = ctrl
@@ -269,10 +309,50 @@ mod tests {
     }
 
     #[test]
+    fn cancel_and_key_switch_emit_bypassed_release_to_prevent_stuck_keys() {
+        let mut ctrl = RepeatController::new();
+        let t0 = Instant::now();
+        ctrl.set_info(25, 100, t0);
+        ctrl.on_handled_press(14, 500, t0);
+        ctrl.mark_bypassed();
+
+        // Deactivate / Reset cancel returns balancing release with synthetic timestamp.
+        assert_eq!(
+            ctrl.cancel(t0 + Duration::from_millis(250)),
+            Some(BypassedRelease {
+                keycode: 14,
+                time: 750,
+            })
+        );
+        assert_eq!(ctrl.cancel(t0 + Duration::from_millis(300)), None);
+
+        // Switching to a different handled key while bypassed also emits release for old key.
+        ctrl.on_handled_press(14, 1000, t0);
+        ctrl.mark_bypassed();
+        assert_eq!(
+            ctrl.on_handled_press(19, 1120, t0 + Duration::from_millis(120)),
+            Some(BypassedRelease {
+                keycode: 14,
+                time: 1120,
+            })
+        );
+
+        // Disabling repeat (rate=0) while bypassed also emits balancing release.
+        ctrl.mark_bypassed();
+        assert_eq!(
+            ctrl.set_info(0, 400, t0 + Duration::from_millis(220)),
+            Some(BypassedRelease {
+                keycode: 19,
+                time: 1220,
+            })
+        );
+    }
+
+    #[test]
     fn late_tick_clamps_deadline_without_bursting() {
         let mut ctrl = RepeatController::new();
-        ctrl.set_info(25, 400); // 40ms interval
         let t0 = Instant::now();
+        ctrl.set_info(25, 400, t0); // 40ms interval
         ctrl.on_handled_press(19, 0, t0);
 
         // Suppose the loop was delayed by 2 seconds

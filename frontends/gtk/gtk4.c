@@ -20,6 +20,19 @@ static gboolean my_ime_gtk4_filter_keypress(GtkIMContext *context, GdkEvent *eve
     }
 
     MyImeGtkContext *self = (MyImeGtkContext *)context;
+    if (my_ime_gtk_is_sensitive_purpose(context)) {
+        if (self->preedit_visible) {
+            my_ime_gtk_common_reset(self);
+        }
+        if (self->fallback != NULL) {
+            g_object_ref(self);
+            gboolean fallback_handled = gtk_im_context_filter_keypress(self->fallback, event);
+            g_object_unref(self);
+            return fallback_handled;
+        }
+        return FALSE;
+    }
+
     bool pressed = (etype == GDK_KEY_PRESS);
     uint32_t keycode = my_ime_normalize_keycode((guint16)gdk_key_event_get_keycode(event));
     uint32_t keysym = (uint32_t)gdk_key_event_get_keyval(event);

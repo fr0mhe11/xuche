@@ -180,25 +180,52 @@ impl AppState {
         }
     }
 
+    fn is_sensitive(&self) -> bool {
+        match self.backend {
+            ActiveBackend::V1(ref v1) => v1.is_sensitive(),
+            ActiveBackend::V2(ref v2) => v2.is_sensitive(),
+            ActiveBackend::None => false,
+        }
+    }
+
+    /// Cancels any active key repeat and emits a balancing `KeyState::Released`
+    /// if a previous repeat tick had already emitted a synthetic bypassed `Pressed`.
+    fn cancel_repeat(&mut self) {
+        if let Some(rel) = self.repeat.cancel(Instant::now()) {
+            self.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
+        }
+    }
+
     fn handle_key_event(&mut self, time: u32, wayland_keycode: u32, key_state: WEnum<KeyState>) {
         let raw_state = u32::from(key_state);
         // KeyState::Pressed = 1, KeyState::Repeated = 2 (in newer wl_keyboard versions).
-        let pressed = matches!(key_state, WEnum::Value(KeyState::Pressed)) || raw_state == 2;
+        let is_compositor_repeat = raw_state == 2;
+        let pressed = matches!(key_state, WEnum::Value(KeyState::Pressed)) || is_compositor_repeat;
+        // Never forward raw KeyState::Repeated(2) to v1 context.key or v2 virtual_keyboard_v1
+        // (which only accept Released=0 / Pressed=1).
+        let forward_state = if is_compositor_repeat {
+            KeyState::Pressed as u32
+        } else {
+            raw_state
+        };
 
         if !pressed {
             self.repeat.on_release(wayland_keycode);
         }
 
-        if !self.is_active() {
-            self.forward_bypass_key(time, wayland_keycode, raw_state);
+        if !self.is_active() || self.is_sensitive() {
+            if pressed {
+                self.cancel_repeat();
+            }
+            self.forward_bypass_key(time, wayland_keycode, forward_state);
             return;
         }
 
         let Some(translated) = self.xkb.translate_key(wayland_keycode, pressed) else {
             if pressed {
-                self.repeat.cancel();
+                self.cancel_repeat();
             }
-            self.forward_bypass_key(time, wayland_keycode, raw_state);
+            self.forward_bypass_key(time, wayland_keycode, forward_state);
             return;
         };
 
@@ -213,37 +240,45 @@ impl AppState {
             ActiveBackend::V1(ref mut v1) => {
                 v1.apply_response(&resp);
                 if !resp.handled {
-                    v1.forward_key(time, wayland_keycode, raw_state);
+                    v1.forward_key(time, wayland_keycode, forward_state);
                 }
             }
             ActiveBackend::V2(ref mut v2) => {
                 v2.apply_response(&resp);
                 if !resp.handled {
-                    v2.forward_key(time, wayland_keycode, raw_state);
+                    v2.forward_key(time, wayland_keycode, forward_state);
                 }
             }
             ActiveBackend::None => {}
         }
 
         if pressed {
-            if should_repeat_response(&resp) && self.xkb.key_repeats(wayland_keycode) {
-                self.repeat
-                    .on_handled_press(wayland_keycode, time, Instant::now());
-            } else {
-                self.repeat.cancel();
+            if !is_compositor_repeat {
+                if should_repeat_response(&resp) && self.xkb.key_repeats(wayland_keycode) {
+                    if let Some(rel) =
+                        self.repeat
+                            .on_handled_press(wayland_keycode, time, Instant::now())
+                    {
+                        self.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
+                    }
+                } else {
+                    self.cancel_repeat();
+                }
+            } else if !should_repeat_response(&resp) {
+                self.cancel_repeat();
             }
         }
     }
 
     /// Processes a client-side repeat timer tick for a held key.
     fn handle_repeat_tick(&mut self, tick: RepeatTick) {
-        if !self.is_active() {
-            self.repeat.cancel();
+        if !self.is_active() || self.is_sensitive() {
+            self.cancel_repeat();
             return;
         }
 
         let Some(translated) = self.xkb.translate_key(tick.keycode, true) else {
-            self.repeat.cancel();
+            self.cancel_repeat();
             return;
         };
 
@@ -396,18 +431,20 @@ impl Dispatch<ZwpInputMethodV1, ()> for AppState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let ActiveBackend::V1(ref mut v1) = state.backend {
-            match event {
-                zwp_input_method_v1::Event::Activate { id } => {
-                    state.repeat.cancel();
+        match event {
+            zwp_input_method_v1::Event::Activate { id } => {
+                state.cancel_repeat();
+                if let ActiveBackend::V1(ref mut v1) = state.backend {
                     v1.on_activate(id, qh, &mut state.client);
                 }
-                zwp_input_method_v1::Event::Deactivate { context } => {
-                    state.repeat.cancel();
+            }
+            zwp_input_method_v1::Event::Deactivate { context } => {
+                state.cancel_repeat();
+                if let ActiveBackend::V1(ref mut v1) = state.backend {
                     v1.on_deactivate(context, &mut state.client);
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
 }
@@ -421,17 +458,29 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for AppState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let ActiveBackend::V1(ref mut v1) = state.backend {
-            match event {
-                zwp_input_method_context_v1::Event::CommitState { serial } => {
+        match event {
+            zwp_input_method_context_v1::Event::CommitState { serial } => {
+                if let ActiveBackend::V1(ref mut v1) = state.backend {
                     v1.on_commit_state(serial);
                 }
-                zwp_input_method_context_v1::Event::Reset => {
-                    state.repeat.cancel();
+            }
+            zwp_input_method_context_v1::Event::Reset => {
+                state.cancel_repeat();
+                if let ActiveBackend::V1(ref mut v1) = state.backend {
                     v1.on_reset(&mut state.client);
                 }
-                _ => {}
             }
+            zwp_input_method_context_v1::Event::ContentType { hint, purpose } => {
+                let became_sensitive = if let ActiveBackend::V1(ref mut v1) = state.backend {
+                    v1.on_content_type(hint, purpose, &mut state.client)
+                } else {
+                    false
+                };
+                if became_sensitive {
+                    state.cancel_repeat();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -478,7 +527,9 @@ impl Dispatch<WlKeyboard, ()> for AppState {
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat.set_info(rate, delay);
+                if let Some(rel) = state.repeat.set_info(rate, delay, Instant::now()) {
+                    state.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
+                }
             }
             _ => {}
         }
@@ -496,23 +547,39 @@ impl Dispatch<ZwpInputMethodV2, ()> for AppState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let ActiveBackend::V2(ref mut v2) = state.backend {
-            match event {
-                zwp_input_method_v2::Event::Activate => v2.on_activate(),
-                zwp_input_method_v2::Event::Deactivate => v2.on_deactivate(),
-                zwp_input_method_v2::Event::Done => {
-                    if v2.on_done(&mut state.client) {
-                        state.repeat.cancel();
-                    }
+        match event {
+            zwp_input_method_v2::Event::Activate => {
+                if let ActiveBackend::V2(ref mut v2) = state.backend {
+                    v2.on_activate();
                 }
-                zwp_input_method_v2::Event::Unavailable => {
-                    log_error!(
-                        "v2: input method unavailable (another IME is already bound to this seat)"
-                    );
-                    state.should_exit = true;
-                }
-                _ => {}
             }
+            zwp_input_method_v2::Event::Deactivate => {
+                if let ActiveBackend::V2(ref mut v2) = state.backend {
+                    v2.on_deactivate();
+                }
+            }
+            zwp_input_method_v2::Event::ContentType { hint, purpose } => {
+                if let ActiveBackend::V2(ref mut v2) = state.backend {
+                    v2.on_content_type(hint, purpose);
+                }
+            }
+            zwp_input_method_v2::Event::Done => {
+                let should_cancel = if let ActiveBackend::V2(ref mut v2) = state.backend {
+                    v2.on_done(&mut state.client)
+                } else {
+                    false
+                };
+                if should_cancel {
+                    state.cancel_repeat();
+                }
+            }
+            zwp_input_method_v2::Event::Unavailable => {
+                log_error!(
+                    "v2: input method unavailable (another IME is already bound to this seat)"
+                );
+                state.should_exit = true;
+            }
+            _ => {}
         }
     }
 }
@@ -555,7 +622,9 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for AppState {
                 }
             }
             zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
-                state.repeat.set_info(rate, delay);
+                if let Some(rel) = state.repeat.set_info(rate, delay, Instant::now()) {
+                    state.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
+                }
             }
             _ => {}
         }

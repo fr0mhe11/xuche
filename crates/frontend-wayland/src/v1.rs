@@ -13,11 +13,24 @@ use crate::AppState;
 /// `ZWP_TEXT_INPUT_V1_PREEDIT_STYLE_UNDERLINE` (from `text-input-unstable-v1`).
 const PREEDIT_STYLE_UNDERLINE: u32 = 5;
 
+/// `ZWP_TEXT_INPUT_V1_CONTENT_HINT_HIDDEN_TEXT` (from `text-input-unstable-v1.xml`).
+pub const CONTENT_HINT_HIDDEN_TEXT: u32 = 0x40;
+
+/// `ZWP_TEXT_INPUT_V1_CONTENT_PURPOSE_PASSWORD` (from `text-input-unstable-v1.xml`).
+pub const CONTENT_PURPOSE_PASSWORD: u32 = 8;
+
+/// Returns `true` when v1 content type marks a password / hidden-text field
+/// that MUST bypass IME composition immediately.
+pub const fn is_sensitive_content_v1(hint: u32, purpose: u32) -> bool {
+    purpose == CONTENT_PURPOSE_PASSWORD || (hint & CONTENT_HINT_HIDDEN_TEXT) != 0
+}
+
 pub struct V1State {
     _im: ZwpInputMethodV1,
     context: Option<ZwpInputMethodContextV1>,
     keyboard: Option<WlKeyboard>,
     serial: u32,
+    sensitive_content: bool,
     last_preedit: String,
 }
 
@@ -28,12 +41,17 @@ impl V1State {
             context: None,
             keyboard: None,
             serial: 0,
+            sensitive_content: false,
             last_preedit: String::new(),
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.context.is_some()
+    }
+
+    pub fn is_sensitive(&self) -> bool {
+        self.sensitive_content
     }
 
     /// Handles `zwp_input_method_v1::Event::Activate`: grabs keyboard and notifies daemon `FocusIn`.
@@ -48,6 +66,7 @@ impl V1State {
             prev.destroy();
         }
 
+        self.sensitive_content = false;
         self.last_preedit.clear();
         let _ = client.focus_in();
         let keyboard = ctx.grab_keyboard(qh, ());
@@ -57,14 +76,15 @@ impl V1State {
         log_info!("v1: activate (keyboard grabbed, FocusIn sent)");
     }
 
-    /// Handles `zwp_input_method_v1::Event::Deactivate`: flushes daemon preedit and destroys context.
+    /// Handles `zwp_input_method_v1::Event::Deactivate`: resets daemon state, clears
+    /// password/content-type flag, and destroys context.
+    ///
+    /// We intentionally do NOT emit `ctx.commit_string` here because `preedit_string`
+    /// already supplies the `commit` fallback string (matching `text-input-unstable-v1`
+    /// and `reference/kime`), avoiding double-commits on focus loss.
     pub fn on_deactivate(&mut self, ctx: ZwpInputMethodContextV1, client: &mut InputClient) {
-        let flush = client.focus_out();
-        if let Some(commit) = flush.commit {
-            if !commit.is_empty() {
-                ctx.commit_string(self.serial, commit);
-            }
-        }
+        let _ = client.focus_out();
+        self.sensitive_content = false;
         self.last_preedit.clear();
         self.release_keyboard();
 
@@ -72,7 +92,23 @@ impl V1State {
             self.context = None;
         }
         ctx.destroy();
-        log_info!("v1: deactivate (FocusOut flushed, context destroyed)");
+        log_info!("v1: deactivate (FocusOut reset, context destroyed)");
+    }
+
+    /// Handles `zwp_input_method_context_v1::Event::ContentType`.
+    ///
+    /// Returns `true` if the field transitioned into a sensitive (password/hidden)
+    /// state so the caller cancels any active repeat timer.
+    pub fn on_content_type(&mut self, hint: u32, purpose: u32, client: &mut InputClient) -> bool {
+        let was_sensitive = self.sensitive_content;
+        let now_sensitive = is_sensitive_content_v1(hint, purpose);
+        self.sensitive_content = now_sensitive;
+        if !was_sensitive && now_sensitive {
+            let flush = client.reset();
+            self.apply_response(&flush);
+            return true;
+        }
+        false
     }
 
     pub fn on_commit_state(&mut self, serial: u32) {
@@ -166,5 +202,23 @@ impl V1State {
                 kb.release();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_content_v1_detects_password_and_hidden_text_only() {
+        // Normal (0), Terminal (12), and SensitiveData-only (0x80) allow Hangul.
+        assert!(!is_sensitive_content_v1(0, 0));
+        assert!(!is_sensitive_content_v1(0, 12));
+        assert!(!is_sensitive_content_v1(0x80, 0));
+
+        // Password purpose (8) and HiddenText hint (0x40, or combined password 0xc0) bypass.
+        assert!(is_sensitive_content_v1(0, CONTENT_PURPOSE_PASSWORD));
+        assert!(is_sensitive_content_v1(CONTENT_HINT_HIDDEN_TEXT, 0));
+        assert!(is_sensitive_content_v1(0xc0, CONTENT_PURPOSE_PASSWORD));
     }
 }

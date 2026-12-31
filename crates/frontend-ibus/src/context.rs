@@ -1,6 +1,6 @@
 //! Dynamic `/org/freedesktop/IBus/InputContext_<N>` D-Bus interfaces backed by `client-sdk::InputClient`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use client_sdk::InputClient;
@@ -11,7 +11,8 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, ObjectServer};
 
 use crate::ibus_types::{
-    build_ibus_text, parse_ibus_state, plan_signals, ContextSignal, IBUS_PREEDIT_COMMIT,
+    build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_flush_signals, plan_signals,
+    ContextSignal, IBUS_PREEDIT_COMMIT,
 };
 use crate::log::{log_info, log_warn};
 
@@ -27,6 +28,8 @@ pub struct SharedContextState {
     /// When true, GTK3 listens to `UpdatePreeditTextWithMode` instead of `UpdatePreeditText`.
     client_commit_preedit: Arc<AtomicBool>,
     effective_post_process: Arc<AtomicBool>,
+    /// Tracks `IBusInputPurpose` from `SetContentType`/`ContentType` to bypass PASSWORD(5)/PIN(6).
+    content_purpose: Arc<AtomicU32>,
 }
 
 impl SharedContextState {
@@ -37,6 +40,7 @@ impl SharedContextState {
             client: Arc::new(AsyncMutex::new(Some(client))),
             client_commit_preedit: Arc::new(AtomicBool::new(false)),
             effective_post_process: Arc::new(AtomicBool::new(false)),
+            content_purpose: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -67,14 +71,14 @@ impl InputContext {
         Self { state }
     }
 
-    async fn emit_response_signals(
+    async fn emit_signals(
         &self,
         emitter: &SignalEmitter<'_>,
-        resp: &KeyResponse,
+        signals: Vec<ContextSignal>,
     ) -> zbus::fdo::Result<()> {
         let use_with_mode = self.state.client_commit_preedit.load(Ordering::Relaxed);
 
-        for sig in plan_signals(resp) {
+        for sig in signals {
             match sig {
                 ContextSignal::Commit(text) => {
                     let val = build_ibus_text(&text, false).map_err(|err| {
@@ -112,6 +116,45 @@ impl InputContext {
         }
         Ok(())
     }
+
+    async fn emit_response_signals(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        resp: &KeyResponse,
+    ) -> zbus::fdo::Result<()> {
+        self.emit_signals(emitter, plan_signals(resp)).await
+    }
+
+    async fn emit_flush_signals(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        resp: &KeyResponse,
+    ) -> zbus::fdo::Result<()> {
+        let client_commit = self.state.client_commit_preedit.load(Ordering::Relaxed);
+        self.emit_signals(emitter, plan_flush_signals(resp, client_commit))
+            .await
+    }
+
+    async fn update_content_purpose(&self, purpose: u32, emitter: &SignalEmitter<'_>) {
+        let prev = self.state.content_purpose.swap(purpose, Ordering::Relaxed);
+        if !is_sensitive_purpose(prev) && is_sensitive_purpose(purpose) {
+            let mut guard = self.state.client.lock().await;
+            let resp = match guard.take() {
+                Some(mut client) => {
+                    let (client, resp) = tokio::task::spawn_blocking(move || {
+                        let resp = client.reset();
+                        (client, resp)
+                    })
+                    .await
+                    .map_or_else(|_| (None, KeyResponse::bypass()), |(c, r)| (Some(c), r));
+                    *guard = client;
+                    resp
+                }
+                None => KeyResponse::bypass(),
+            };
+            let _ = self.emit_flush_signals(emitter, &resp).await;
+        }
+    }
 }
 
 #[interface(name = "org.freedesktop.IBus.InputContext")]
@@ -124,6 +167,11 @@ impl InputContext {
         state: u32,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<bool> {
+        // Password (5) and PIN (6) fields MUST always bypass IME processing immediately.
+        if is_sensitive_purpose(self.state.content_purpose.load(Ordering::Relaxed)) {
+            return Ok(false);
+        }
+
         let (modifiers, pressed) = parse_ibus_state(state);
 
         // Hold the async lock across the IPC roundtrip + signal emission so
@@ -174,6 +222,9 @@ impl InputContext {
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
+        // Reset content purpose so a password widget cannot taint the next widget.
+        self.state.content_purpose.store(0, Ordering::Relaxed);
+
         let mut guard = self.state.client.lock().await;
         let resp = match guard.take() {
             Some(mut client) => {
@@ -189,7 +240,7 @@ impl InputContext {
             None => KeyResponse::bypass(),
         };
 
-        self.emit_response_signals(&emitter, &resp).await?;
+        self.emit_flush_signals(&emitter, &resp).await?;
         Ok(())
     }
 
@@ -213,7 +264,7 @@ impl InputContext {
             None => KeyResponse::bypass(),
         };
 
-        self.emit_response_signals(&emitter, &resp).await?;
+        self.emit_flush_signals(&emitter, &resp).await?;
         Ok(())
     }
 
@@ -254,9 +305,15 @@ impl InputContext {
     ) {
     }
 
-    // Method stubs for toolkits that call these directly instead of via D-Bus Properties.
     #[zbus(name = "SetContentType")]
-    async fn set_content_type_method(&self, _purpose: u32, _hints: u32) {}
+    async fn set_content_type_method(
+        &self,
+        purpose: u32,
+        _hints: u32,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) {
+        self.update_content_purpose(purpose, &emitter).await;
+    }
 
     #[zbus(name = "SetClientCommitPreedit")]
     async fn set_client_commit_preedit_method(&self, client_commit: bool) {
@@ -274,7 +331,13 @@ impl InputContext {
     }
 
     #[zbus(property, name = "ContentType")]
-    async fn set_content_type(&self, _value: (u32, u32)) {}
+    async fn set_content_type(
+        &self,
+        value: (u32, u32),
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) {
+        self.update_content_purpose(value.0, &emitter).await;
+    }
 
     #[zbus(
         property(emits_changed_signal = "false"),
