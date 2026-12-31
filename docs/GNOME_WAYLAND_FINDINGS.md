@@ -69,6 +69,13 @@ Scope strictly to `commit.is_some() && prev_preedit == Some(new_preedit)` (`!new
    - Rapid subsequent `KeyPress` (e.g. `ㄱ` + `ㄱ` + `ㅏ` within <3ms) cancels stale `deferred_preedit` while keeping `last_preedit = None`, so the daemon's `"가"` renders cleanly.
    - `Reset` (still focused) while `deferred_preedit` is pending explicitly emits `Commit(deferred.text)` since `ibus-daemon` has not cached it yet.
 
+### Trade-offs & Sunset (Removal) Criteria
+- **Why it applies globally across GNOME Wayland apps:** IBus engines do not receive client `app_id` / window class, and some terminals (e.g., Flatpak terminals) report `purpose=0` (`FREE_FORM`) rather than `purpose=10` (`TERMINAL`), so `DeferredPreedit` cannot reliably gate on client identity.
+- **Observed trade-off:**
+  - **Firefox / GTK3+ (already fixed upstream):** Emit `SetSurroundingText` ack in **1–4ms**, so standard two-`done()` delivery passes cleanly with zero breakage or visible stall.
+  - **Terminals without `SURROUNDING_TEXT` (`caps=0x9`):** Flush on `SetCursorLocation` (~7ms) or `DEFERRED_PREEDIT_FALLBACK` (16ms), which can produce a brief 7–16ms block-cursor flicker specifically on consecutive identical jamo (`ㄱㄱ`, `ㅇㅇ`) — an intentional trade-off to keep Chromium/Electron `ㄱㄱ` functional until upstream fixes `ZwpTextInputWrapperV3`.
+- **Sunset / removal criteria:** Once upstream Chromium/Electron fixes `ZwpTextInputWrapperV3::OnDone()` to honor an identical `preedit_string` after `commit_string` within a single `done()` (matching Firefox/GTK) and that fix ships across mainstream Electron apps, remove `deferred_preedit` / `DeferredPreedit` / `DEFERRED_PREEDIT_FALLBACK` strictly inside `crates/frontend-ibus-engine` (`ibus_types.rs` and `engine.rs`) — zero changes needed in `engine`, `daemon`, or other frontends.
+
 ---
 
 ## 4. Finding 2: Flatpak Zen (Firefox) Search Bar Flicker
