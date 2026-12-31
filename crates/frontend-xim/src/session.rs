@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use protocol::KeyResponse;
-use x11rb::protocol::xproto::{KeyPressEvent, KEY_RELEASE_EVENT};
+use x11rb::protocol::xproto::{KeyPressEvent, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
 use xim::{CommitData, Feedback, ForwardEventFlag, PreeditDrawStatus, Request, XEvent};
 
 use crate::keymap::{PreeditDrawPlan, PreeditTracker};
@@ -46,6 +46,25 @@ pub fn utf8_to_compound_text(text: &str) -> Vec<u8> {
     out.extend_from_slice(text.as_bytes());
     out.extend_from_slice(CTEXT_UTF8_END);
     out
+}
+
+/// Returns `true` when `release` is an X11 non-detectable auto-repeat synthetic
+/// `KeyRelease` immediately followed by a `KeyPress` with the same `detail` and `time`.
+pub const fn is_synthetic_x11_repeat_release(
+    release: &KeyPressEvent,
+    next: Option<&KeyPressEvent>,
+) -> bool {
+    if (release.response_type & 0x7f) != KEY_RELEASE_EVENT {
+        return false;
+    }
+    match next {
+        Some(press) => {
+            (press.response_type & 0x7f) == KEY_PRESS_EVENT
+                && press.detail == release.detail
+                && press.time == release.time
+        }
+        None => false,
+    }
 }
 
 /// Converts an `x11rb` `KeyPressEvent` / `KeyReleaseEvent` into `xim::XEvent`.
@@ -178,6 +197,14 @@ impl IcSyncMachine {
 
     pub fn pop_inbound(&mut self) -> Option<KeyPressEvent> {
         self.inbound.pop_front()
+    }
+
+    pub fn peek_inbound(&self) -> Option<&KeyPressEvent> {
+        self.inbound.front()
+    }
+
+    pub fn has_inbound(&self) -> bool {
+        !self.inbound.is_empty()
     }
 
     /// Enqueues ordered high-level wire operations derived from a daemon `KeyResponse`.
@@ -680,5 +707,23 @@ mod tests {
         let reqs = sm.drain_ready_requests(1, 1, t0);
         assert_eq!(reqs.len(), 1);
         assert!(matches!(reqs[0], Request::Commit { .. }));
+    }
+
+    #[test]
+    fn synthetic_x11_repeat_release_matches_same_detail_and_time_only() {
+        let mut rel = sample_key_event(KEY_RELEASE_EVENT, 65);
+        rel.time = 1400;
+        let mut press_same = sample_key_event(KEY_PRESS_EVENT, 65);
+        press_same.time = 1400;
+        let mut press_later = sample_key_event(KEY_PRESS_EVENT, 65);
+        press_later.time = 1401;
+        let mut press_other = sample_key_event(KEY_PRESS_EVENT, 38);
+        press_other.time = 1400;
+
+        assert!(is_synthetic_x11_repeat_release(&rel, Some(&press_same)));
+        assert!(!is_synthetic_x11_repeat_release(&rel, Some(&press_later)));
+        assert!(!is_synthetic_x11_repeat_release(&rel, Some(&press_other)));
+        assert!(!is_synthetic_x11_repeat_release(&rel, None));
+        assert!(!is_synthetic_x11_repeat_release(&press_same, Some(&press_same)));
     }
 }

@@ -159,6 +159,10 @@ fn run_session(im_name: &str, sync_enabled: bool) -> SessionExit {
             break;
         }
 
+        if let Err(err) = handler.drive_pending_sessions(&mut transport) {
+            log_warn!("XIM pending event processing error: {err}");
+        }
+
         if let Err(err) = handler.flush_expired_sync_sessions(&mut transport) {
             log_warn!("failed to fail-open resume expired XIM sync session: {err}");
         }

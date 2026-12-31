@@ -80,18 +80,6 @@ uint32_t fallbackKeysym(const QKeyEvent *keyEvent) {
     return 0u;
 }
 
-// Mirrors `frontend-wayland/src/repeat.rs::should_repeat_response` (inverted):
-// toggle keys return handled=true with either preedit==NULL or (commit!=NULL && preedit=="").
-bool isToggleResponse(const MyImeKeyResponse &resp) {
-    if (!resp.handled) {
-        return false;
-    }
-    if (resp.preedit == nullptr) {
-        return true;
-    }
-    return (resp.preedit[0] == '\0') && (resp.commit != nullptr && resp.commit[0] != '\0');
-}
-
 QList<QInputMethodEvent::Attribute> buildPreeditAttrs(const QString &preedit) {
     QList<QInputMethodEvent::Attribute> attrs;
     if (!preedit.isEmpty()) {
@@ -144,12 +132,6 @@ MyImeInputContext::~MyImeInputContext() {
 
 bool MyImeInputContext::isValid() const {
     return client_ != nullptr;
-}
-
-void MyImeInputContext::clearSuppressedToggleRepeat() {
-    has_suppressed_toggle_repeat_ = false;
-    suppressed_toggle_keycode_ = 0;
-    suppressed_toggle_qt_key_ = 0;
 }
 
 bool MyImeInputContext::applyResponse(QObject *target, MyImeKeyResponse &resp) {
@@ -215,7 +197,6 @@ bool MyImeInputContext::applyResponse(QObject *target, MyImeKeyResponse &resp) {
 }
 
 void MyImeInputContext::reset() {
-    clearSuppressedToggleRepeat();
     if (client_ == nullptr) {
         return;
     }
@@ -305,6 +286,14 @@ bool MyImeInputContext::filterEvent(const QEvent *event) {
 
     const auto *keyEvent = static_cast<const QKeyEvent *>(event);
     const bool pressed = (etype == QEvent::KeyPress);
+    // Qt synthesizes KeyRelease(isAutoRepeat=true) before every auto-repeat
+    // KeyPress(isAutoRepeat=true). Do not forward synthetic auto-repeat releases
+    // to the daemon so HangulEngine sees continuous held-key repeats until the
+    // physical KeyRelease(isAutoRepeat=false) arrives.
+    if (!pressed && keyEvent->isAutoRepeat()) {
+        return false;
+    }
+
     const uint32_t keycode = normalizeScanCode(keyEvent->nativeScanCode());
     uint32_t keysym = static_cast<uint32_t>(keyEvent->nativeVirtualKey());
     if (keysym == 0u) {
@@ -312,36 +301,8 @@ bool MyImeInputContext::filterEvent(const QEvent *event) {
     }
     const uint32_t modifiers = mapModifiers(keyEvent->modifiers(), keyEvent->nativeModifiers());
 
-    // Suppress OS auto-repeat ONLY for the key that just triggered a Hangul/Latin
-    // toggle (preventing Shift+Space oscillation). Never suppress BackSpace or
-    // normal typing/navigation repeats. Match both keycode and Qt::Key so synthetic
-    // events with nativeScanCode() == 0 cannot collide.
-    const int qtKey = keyEvent->key();
-    if (!pressed) {
-        clearSuppressedToggleRepeat();
-    } else if (keyEvent->isAutoRepeat()) {
-        const bool sameSuppressedKey = has_suppressed_toggle_repeat_
-            && keycode == suppressed_toggle_keycode_ && qtKey == suppressed_toggle_qt_key_;
-        if (qtKey != Qt::Key_Backspace && sameSuppressedKey) {
-            return true;
-        }
-        if (has_suppressed_toggle_repeat_ && !sameSuppressedKey) {
-            clearSuppressedToggleRepeat();
-        }
-    } else {
-        clearSuppressedToggleRepeat();
-    }
-
     MyImeKeyResponse resp =
         my_ime_client_key_event(client_, keycode, keysym, modifiers, pressed);
-    const bool shouldSuppressRepeat =
-        pressed && !keyEvent->isAutoRepeat() && qtKey != Qt::Key_Backspace
-        && isToggleResponse(resp);
-    if (shouldSuppressRepeat) {
-        has_suppressed_toggle_repeat_ = true;
-        suppressed_toggle_keycode_ = keycode;
-        suppressed_toggle_qt_key_ = qtKey;
-    }
     return applyResponse(targetGuard.data(), resp);
 }
 
@@ -356,8 +317,6 @@ void MyImeInputContext::setFocusObject(QObject *object) {
     if (!has_focus_object_ && nextTarget == nullptr) {
         return;
     }
-
-    clearSuppressedToggleRepeat();
 
     if (has_focus_object_ && client_ != nullptr) {
         MyImeKeyResponse resp = my_ime_client_focus_out(client_);

@@ -13,7 +13,7 @@ use xim::{ErrorCode, InputStyle};
 
 use crate::keymap::{normalize_x11_keycode, X11Keymap};
 use crate::log::{log_info, log_warn};
-use crate::session::{key_event_to_xim, IcKey, IcSyncMachine};
+use crate::session::{is_synthetic_x11_repeat_release, key_event_to_xim, IcKey, IcSyncMachine};
 use crate::transport::{IcInfo, TransportError, XimCallback, XimTransport};
 
 // X11 KeyPressMask (1 << 0) | KeyReleaseMask (1 << 1)
@@ -124,6 +124,26 @@ impl XimHandler {
         Ok(())
     }
 
+    /// Drives any IC that still has queued inbound events (such as a `KeyRelease`
+    /// deferred until the end of the non-blocking X11 `poll_for_event` drain).
+    pub fn drive_pending_sessions<C: Connection>(
+        &mut self,
+        transport: &mut XimTransport<C>,
+    ) -> Result<(), TransportError> {
+        let pending: Vec<IcKey> = self
+            .sessions
+            .iter()
+            .filter_map(|(&key, session)| {
+                (session.sync.has_inbound() && !session.sync.is_waiting_sync()).then_some(key)
+            })
+            .collect();
+        let now = Instant::now();
+        for key in pending {
+            self.drive_session(transport, key, now)?;
+        }
+        Ok(())
+    }
+
     fn forward_cursor_rect<C: Connection>(&mut self, transport: &XimTransport<C>, ic: &IcInfo) {
         let spot = &ic.preedit_spot;
         let line_space = i32::try_from(ic.line_space).unwrap_or(0);
@@ -181,6 +201,20 @@ impl XimHandler {
                 KEY_RELEASE_EVENT => false,
                 _ => continue,
             };
+
+            // X11 non-detectable auto-repeat synthesizes KeyRelease(detail, T)
+            // immediately before KeyPress(detail, T). Skip forwarding the fake
+            // release to the daemon so HangulEngine sees continuous held repeats,
+            // while still passing it asynchronously to the X11 client.
+            if !pressed && is_synthetic_x11_repeat_release(&xev, session.sync.peek_inbound()) {
+                session.sync.enqueue_response(
+                    &protocol::KeyResponse::bypass(),
+                    Some(key_event_to_xim(&xev)),
+                    false,
+                    false,
+                );
+                continue;
+            }
 
             let raw_state = u16::from(xev.state);
             let modifiers = self.keymap.parse_modifiers(raw_state);
@@ -336,10 +370,17 @@ impl<C: Connection> XimCallback<C> for XimHandler {
         if !matches!(xev.response_type & 0x7f, KEY_PRESS_EVENT | KEY_RELEASE_EVENT) {
             return Ok(());
         }
+        let is_release = (xev.response_type & 0x7f) == KEY_RELEASE_EVENT;
         if let Some(session) = self.sessions.get_mut(&ic.key) {
             session.sync.push_inbound(*xev);
         }
-        self.drive_session(transport, ic.key, Instant::now())
+        if is_release {
+            // Defer KeyRelease until the non-blocking X11 event batch drains so any
+            // paired synthetic auto-repeat KeyPress(detail, T) is visible via peek_inbound().
+            Ok(())
+        } else {
+            self.drive_session(transport, ic.key, Instant::now())
+        }
     }
 
     fn on_sync_reply(

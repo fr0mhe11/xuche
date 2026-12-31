@@ -19,6 +19,9 @@ pub struct HangulEngine {
     /// enabled; toggled on matching solo Release and cancelled by any other key,
     /// `Reset`, or `FocusOut`.
     pending_release_toggle: Option<u32>,
+    /// Tracks a non-modifier toggle key `(keycode, keysym)` currently held down so
+    /// OS auto-repeat `Press` events do not oscillate mode before physical `Release`.
+    held_toggle_key: Option<(u32, u32)>,
 }
 
 impl HangulEngine {
@@ -29,6 +32,7 @@ impl HangulEngine {
             mode,
             composition: Composition::Empty,
             pending_release_toggle: None,
+            held_toggle_key: None,
         }
     }
 
@@ -38,6 +42,7 @@ impl HangulEngine {
             mode,
             composition: Composition::Empty,
             pending_release_toggle: None,
+            held_toggle_key: None,
         }
     }
 
@@ -60,6 +65,7 @@ impl HangulEngine {
     /// Sets the input mode, flushing any active preedit if switching away from Hangul.
     pub fn set_mode(&mut self, mode: InputMode) -> KeyResponse {
         self.pending_release_toggle = None;
+        self.held_toggle_key = None;
         self.mode = mode;
         if mode == InputMode::Latin {
             self.flush()
@@ -71,6 +77,7 @@ impl HangulEngine {
     /// Flushes any active preedit (used for `FocusOut` / `Reset`).
     pub fn flush(&mut self) -> KeyResponse {
         self.pending_release_toggle = None;
+        self.held_toggle_key = None;
         if let Some(committed) = self.composition.flush() {
             KeyResponse::flush_and_bypass(committed)
         } else {
@@ -86,7 +93,7 @@ impl HangulEngine {
     /// Processes a single key event according to `ARCHITECTURE.md` Section 4.
     pub fn process_key(
         &mut self,
-        _keycode: u32,
+        keycode: u32,
         incoming_keysym: u32,
         modifiers: Modifiers,
         pressed: bool,
@@ -95,6 +102,12 @@ impl HangulEngine {
         //    except when completing a solo modifier release toggle (still returning
         //    `handled: false` to preserve Wayland/X11 press/release symmetry).
         if !pressed {
+            if self
+                .held_toggle_key
+                .is_some_and(|held| matches_held_key(held, keycode, incoming_keysym))
+            {
+                self.held_toggle_key = None;
+            }
             if self.config.toggle_modifier_on_release
                 && self.pending_release_toggle == Some(incoming_keysym)
             {
@@ -107,6 +120,17 @@ impl HangulEngine {
                 };
             }
             return KeyResponse::bypass();
+        }
+
+        // 1a. Consume OS auto-repeat Presses of a still-held toggle key without
+        //     toggling mode again until physical Release or a different non-modifier Press.
+        if let Some(held) = self.held_toggle_key {
+            if matches_held_key(held, keycode, incoming_keysym) {
+                return KeyResponse::handled();
+            }
+            if !keysym::is_modifier(incoming_keysym) {
+                self.held_toggle_key = None;
+            }
         }
 
         // 1b. When `toggle_modifier_on_release` is active, arm a modifier toggle on
@@ -127,6 +151,7 @@ impl HangulEngine {
 
         // 2. Configured Hangul/Latin toggle keys flush active preedit and toggle mode.
         if self.config.is_toggle_key(incoming_keysym, modifiers) {
+            self.held_toggle_key = Some((keycode, incoming_keysym));
             let committed = self.composition.flush();
             self.mode = self.mode.toggle();
             return match committed {
@@ -176,6 +201,19 @@ impl HangulEngine {
         // 8. Non-composable keys (Return, Space, Tab, Escape, arrows, digits, punctuation)
         //    flush any active preedit and bypass to the application.
         self.flush()
+    }
+}
+
+/// Matches a held `(keycode, keysym)` against an incoming event.
+///
+/// Prefers hardware `keycode` when both sides report one so releasing `Shift`
+/// before a shifted toggle key still matches on physical `Release`; falls back
+/// to `keysym` for synthetic `keycode == 0` events.
+const fn matches_held_key(held: (u32, u32), keycode: u32, keysym: u32) -> bool {
+    if held.0 != 0 && keycode != 0 {
+        held.0 == keycode
+    } else {
+        held.1 == keysym
     }
 }
 
@@ -620,6 +658,10 @@ mod tests {
         );
         assert_eq!(eng.mode(), InputMode::Latin);
         assert!(!eng.has_preedit());
+        assert_eq!(
+            release(&mut eng, keysym::HANGUL, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
 
         // Toggle back to Hangul when preedit is empty
         let resp2 = press(&mut eng, keysym::HANGUL, Modifiers::empty());
@@ -634,6 +676,10 @@ mod tests {
         let resp = press(&mut eng, keysym::ALT_R, Modifiers::ALT);
         assert_eq!(resp, KeyResponse::flush_and_handle("가".into()));
         assert_eq!(eng.mode(), InputMode::Latin);
+        assert_eq!(
+            release(&mut eng, keysym::ALT_R, Modifiers::empty()),
+            KeyResponse::bypass()
+        );
 
         let resp2 = press(&mut eng, keysym::ALT_R, Modifiers::empty());
         assert_eq!(resp2, KeyResponse::handled());
@@ -647,10 +693,91 @@ mod tests {
         let resp = press(&mut eng, keysym::SPACE, Modifiers::SHIFT);
         assert_eq!(resp, KeyResponse::flush_and_handle("다".into()));
         assert_eq!(eng.mode(), InputMode::Latin);
+        assert_eq!(
+            release(&mut eng, keysym::SPACE, Modifiers::SHIFT),
+            KeyResponse::bypass()
+        );
 
         let resp2 = press(&mut eng, keysym::SPACE, Modifiers::SHIFT);
         assert_eq!(resp2, KeyResponse::handled());
         assert_eq!(eng.mode(), InputMode::Hangul);
+    }
+
+    #[test]
+    fn held_shift_space_auto_repeat_toggles_only_once_until_release() {
+        let mut eng = hangul_engine();
+        type_ascii(&mut eng, "gks"); // 한
+
+        // Initial Shift+Space press flushes "한" and switches Hangul -> Latin.
+        assert_eq!(
+            eng.process_key(57, keysym::SPACE, Modifiers::SHIFT, true),
+            KeyResponse::flush_and_handle("한".into())
+        );
+        assert_eq!(eng.mode(), InputMode::Latin);
+
+        // OS auto-repeat Presses while Space is still held must be consumed without toggling.
+        for _ in 0..5 {
+            assert_eq!(
+                eng.process_key(57, keysym::SPACE, Modifiers::SHIFT, true),
+                KeyResponse::handled()
+            );
+            assert_eq!(eng.mode(), InputMode::Latin);
+        }
+
+        // Releasing Shift before Space must not disarm Space suppression or leak a space.
+        assert_eq!(
+            eng.process_key(42, keysym::SHIFT_L, Modifiers::empty(), false),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            eng.process_key(57, keysym::SPACE, Modifiers::empty(), true),
+            KeyResponse::handled()
+        );
+        assert_eq!(eng.mode(), InputMode::Latin);
+
+        // Physical Space release disarms suppression so the next Shift+Space toggles back.
+        assert_eq!(
+            eng.process_key(57, keysym::SPACE, Modifiers::empty(), false),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            eng.process_key(57, keysym::SPACE, Modifiers::SHIFT, true),
+            KeyResponse::handled()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+
+        // Another non-modifier key press also disarms suppression and composes normally.
+        let r = eng.process_key(19, b'r' as u32, Modifiers::empty(), true);
+        assert_eq!(
+            r,
+            KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("ㄱ".into()),
+            }
+        );
+
+        // Repeated consonant and BackSpace are never suppressed as toggle keys.
+        let r2 = eng.process_key(19, b'r' as u32, Modifiers::empty(), true);
+        assert_eq!(
+            r2,
+            KeyResponse {
+                handled: true,
+                commit: Some("ㄱ".into()),
+                preedit: Some("ㄱ".into()),
+            }
+        );
+        let bs1 = eng.process_key(14, keysym::BACKSPACE, Modifiers::empty(), true);
+        assert_eq!(
+            bs1,
+            KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some(String::new()),
+            }
+        );
+        let bs2 = eng.process_key(14, keysym::BACKSPACE, Modifiers::empty(), true);
+        assert_eq!(bs2, KeyResponse::bypass());
     }
 
     #[test]

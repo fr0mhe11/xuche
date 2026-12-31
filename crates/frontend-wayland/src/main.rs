@@ -94,7 +94,6 @@ pub(crate) struct AppState {
     backend: ActiveBackend,
     xkb: XkbHandler,
     repeat: RepeatController,
-    suppressed_toggle_keycode: Option<u32>,
     client: InputClient,
     should_exit: bool,
 }
@@ -106,7 +105,6 @@ impl AppState {
             backend: ActiveBackend::None,
             xkb: XkbHandler::new(),
             repeat: RepeatController::new(),
-            suppressed_toggle_keycode: None,
             client: InputClient::new(ProtocolKind::Wayland),
             should_exit: false,
         }
@@ -193,7 +191,6 @@ impl AppState {
     /// Cancels any active local repeat timer and emits a balancing `KeyState::Released`
     /// if a bypassed repeat tick left an outstanding synthetic `Pressed`.
     fn cancel_repeat(&mut self) {
-        self.suppressed_toggle_keycode = None;
         if let Some(rel) = self.repeat.cancel() {
             self.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
         }
@@ -210,21 +207,10 @@ impl AppState {
         }
 
         if !self.is_active() {
-            self.suppressed_toggle_keycode = None;
             if pressed {
                 self.cancel_repeat();
             }
             self.forward_bypass_key(time, wayland_keycode, raw_state);
-            return;
-        }
-
-        // Consume compositor `Repeated(2)` events for a key that just triggered a
-        // mode toggle on `Pressed(1)` (e.g. holding Shift+Space) without hitting daemon.
-        if filter_suppressed_toggle_repeat(
-            &mut self.suppressed_toggle_keycode,
-            wayland_keycode,
-            raw_state,
-        ) {
             return;
         }
 
@@ -251,15 +237,6 @@ impl AppState {
             // never on normal modifier-only bypasses (e.g. Shift for ㄲ).
             (resp, !self.client.is_connected())
         });
-
-        if !sensitive && !daemon_disconnected {
-            record_suppressed_toggle(
-                &mut self.suppressed_toggle_keycode,
-                wayland_keycode,
-                raw_state,
-                &resp,
-            );
-        }
 
         match self.backend {
             ActiveBackend::V1(ref mut v1) => {
@@ -689,49 +666,6 @@ const fn is_key_pressed(raw_state: u32) -> bool {
     raw_state == KeyState::Pressed as u32 || raw_state == 2
 }
 
-/// Returns `true` when `resp` is a mode toggle (empty toggle or composing flush toggle),
-/// distinguishing it from BackSpace `ㄷ->""` (`commit: None, preedit: Some("")`) and
-/// repeated consonant input `ㄱㄱㄱ` (`commit: Some("ㄱ"), preedit: Some("ㄱ")`).
-fn is_toggle_response(resp: &KeyResponse) -> bool {
-    resp.handled
-        && ((resp.commit.is_none() && resp.preedit.is_none())
-            || (resp.commit.is_some() && resp.preedit.as_deref() == Some("")))
-}
-
-/// Updates `suppressed` for an incoming key event and returns `true` when a
-/// compositor `Repeated(2)` event for the toggled key should be consumed immediately.
-fn filter_suppressed_toggle_repeat(
-    suppressed: &mut Option<u32>,
-    wayland_keycode: u32,
-    raw_state: u32,
-) -> bool {
-    if raw_state == KeyState::Released as u32 {
-        *suppressed = None;
-        return false;
-    }
-    if raw_state == 2 {
-        if *suppressed == Some(wayland_keycode) {
-            return true;
-        }
-        *suppressed = None;
-        return false;
-    }
-    *suppressed = None;
-    false
-}
-
-/// Arms toggle-repeat suppression when a physical `Pressed(1)` key produced a toggle response.
-fn record_suppressed_toggle(
-    suppressed: &mut Option<u32>,
-    wayland_keycode: u32,
-    raw_state: u32,
-    resp: &KeyResponse,
-) {
-    if raw_state == KeyState::Pressed as u32 && is_toggle_response(resp) {
-        *suppressed = Some(wayland_keycode);
-    }
-}
-
 /// Resolves `(KeyResponse, daemon_disconnected)` for an active key event while
 /// guaranteeing `call_daemon` is NEVER invoked in sensitive (password/PIN) mode.
 fn resolve_key_response<F>(sensitive: bool, call_daemon: F) -> (KeyResponse, bool)
@@ -1048,69 +982,5 @@ xkb_keymap {
             })
         );
         assert_eq!(repeat.time_until_next(t0 + Duration::from_secs(2)), None);
-    }
-
-    #[test]
-    fn toggle_repeat_suppression_blocks_empty_and_composing_toggles_only() {
-        let space_kc = 57u32;
-        let bksp_kc = 14u32;
-        let r_kc = 19u32;
-        let pressed = KeyState::Pressed as u32;
-        let released = KeyState::Released as u32;
-        let repeated = 2u32;
-
-        // 1. Empty toggle: (handled=true, commit=None, preedit=None) -> suppressed on Repeated(2).
-        let empty_toggle = KeyResponse::handled();
-        assert!(is_toggle_response(&empty_toggle));
-        let mut suppressed = None;
-        assert!(!filter_suppressed_toggle_repeat(&mut suppressed, space_kc, pressed));
-        record_suppressed_toggle(&mut suppressed, space_kc, pressed, &empty_toggle);
-        assert_eq!(suppressed, Some(space_kc));
-        assert!(filter_suppressed_toggle_repeat(&mut suppressed, space_kc, repeated));
-        assert!(filter_suppressed_toggle_repeat(&mut suppressed, space_kc, repeated));
-        // Released(0) clears suppression.
-        assert!(!filter_suppressed_toggle_repeat(&mut suppressed, space_kc, released));
-        assert_eq!(suppressed, None);
-        assert!(!filter_suppressed_toggle_repeat(&mut suppressed, space_kc, repeated));
-
-        // 2. Composing toggle: (handled=true, commit=Some("한"), preedit=Some("")) -> suppressed.
-        let composing_toggle = KeyResponse {
-            handled: true,
-            commit: Some("한".into()),
-            preedit: Some(String::new()),
-        };
-        assert!(is_toggle_response(&composing_toggle));
-        assert!(!filter_suppressed_toggle_repeat(&mut suppressed, space_kc, pressed));
-        record_suppressed_toggle(&mut suppressed, space_kc, pressed, &composing_toggle);
-        assert!(filter_suppressed_toggle_repeat(&mut suppressed, space_kc, repeated));
-        // Different key Press(1) clears suppression.
-        assert!(!filter_suppressed_toggle_repeat(&mut suppressed, r_kc, pressed));
-        assert_eq!(suppressed, None);
-        assert!(!filter_suppressed_toggle_repeat(&mut suppressed, space_kc, repeated));
-
-        // 3. BackSpace ㄷ -> "" (handled=true, commit=None, preedit=Some("")) -> NOT a toggle!
-        let bksp_clear = KeyResponse {
-            handled: true,
-            commit: None,
-            preedit: Some(String::new()),
-        };
-        assert!(!is_toggle_response(&bksp_clear));
-        record_suppressed_toggle(&mut suppressed, bksp_kc, pressed, &bksp_clear);
-        assert_eq!(suppressed, None);
-        assert!(!filter_suppressed_toggle_repeat(&mut suppressed, bksp_kc, repeated));
-
-        // 4. Hangul consonant repeat ㄱㄱㄱ (handled=true, commit=Some("ㄱ"), preedit=Some("ㄱ")) -> NOT a toggle!
-        let consonant_repeat = KeyResponse {
-            handled: true,
-            commit: Some("ㄱ".into()),
-            preedit: Some("ㄱ".into()),
-        };
-        assert!(!is_toggle_response(&consonant_repeat));
-        record_suppressed_toggle(&mut suppressed, r_kc, pressed, &consonant_repeat);
-        assert_eq!(suppressed, None);
-        assert!(!filter_suppressed_toggle_repeat(&mut suppressed, r_kc, repeated));
-
-        // 5. Bypassed key -> NOT a toggle.
-        assert!(!is_toggle_response(&KeyResponse::bypass()));
     }
 }

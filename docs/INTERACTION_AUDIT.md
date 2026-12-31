@@ -111,7 +111,8 @@
 2. **Batch B — 프론트엔드 라이프사이클 경계 (`H1`, `H2`, `M3`, `M4`) + Wayland 토글 반복 억제 — ✅ 완료:**
    - `crates/frontend-ibus/src/context.rs`: `FocusOut`의 `content_purpose.store(0)` 제거(`H1`) + 단위 테스트.
    - `crates/frontend-wayland/src/v1.rs`: `on_activate`에서 이전 `context` 교체 시 `prev.destroy()` 직전 `client.focus_out()` 선행 호출(`H2`) + 단위 테스트.
-   - `crates/frontend-wayland/src/main.rs`: `is_toggle_response` + `suppressed_toggle_keycode`로 `Shift+Space` 등 길게 누름 시 `raw_state == 2` 토글 반복 즉시 소비(BackSpace `ㄷ→""`·한글 연타 `ㄱㄱㄱ` 비억제) + 단위 테스트.
+   - `crates/engine/src/lib.rs`: `held_toggle_key` 단일 진실 공급원으로 6개 프론트엔드 전원의 `Shift+Space` 등 길게 누름 토글 반복 억제(BackSpace·한글 연타 비억제, `Shift` 선해제 방어) + 단위 테스트.
+   - `crates/frontend-wayland/src/main.rs`, `frontends/qt/input_context.{hpp,cpp}`, `crates/frontend-xim/src/{session,handler,main}.rs`: 프론트엔드 중복 토글 휴리스틱 제거 + Qt6(`!pressed && isAutoRepeat()`)·XIM(동일 타임스탬프 X11 합성 `Release+Press`)의 가짜 `KeyRelease` 정규화만 유지.
    - `frontends/qt/input_context.cpp`: `applyResponse` 재진입 `reset()` 가드(`M3`) + `update()`의 `ImEnabled | ImHints` 동적 전환 즉시 반영(`M4`).
    - `frontends/gtk/common.h`: `focus_in`에서 비밀번호/PIN 시 `my_ime_client_focus_in` 생략(`M4`).
-3. **검증:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --release -p client-sdk-ffi`, `make -B -C frontends/gtk`, `cmake --build frontends/qt/build` 전부 통과.
+3. **검증:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --release --workspace`, `make -B -C frontends/gtk`, `cmake --build frontends/qt/build` 전부 통과.
