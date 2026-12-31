@@ -10,5 +10,5 @@ path = "src/main.rs"
 [dependencies]
 client-sdk.workspace = true
 protocol.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "signal", "time", "net"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

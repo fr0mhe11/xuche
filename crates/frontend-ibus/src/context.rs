@@ -28,7 +28,7 @@ pub struct SharedContextState {
     /// When true, GTK3 listens to `UpdatePreeditTextWithMode` instead of `UpdatePreeditText`.
     client_commit_preedit: Arc<AtomicBool>,
     effective_post_process: Arc<AtomicBool>,
-    /// Tracks `IBusInputPurpose` from `SetContentType`/`ContentType` to bypass PASSWORD(5)/PIN(6).
+    /// Tracks `IBusInputPurpose` from `SetContentType`/`ContentType` to bypass PASSWORD(8)/PIN(9).
     content_purpose: Arc<AtomicU32>,
     /// Tracks the currently displayed preedit text (`None` when hidden).
     last_preedit: Arc<AsyncMutex<Option<String>>>,
@@ -222,7 +222,7 @@ impl InputContext {
         state: u32,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<bool> {
-        // Password (5) and PIN (6) fields MUST always bypass IME processing immediately.
+        // Password (8) and PIN (9) fields MUST always bypass IME processing immediately.
         if self.state.is_sensitive() {
             let purpose = self.state.content_purpose.load(Ordering::Relaxed);
             log_debug!(
@@ -477,8 +477,11 @@ mod tests {
         let client = InputClient::with_socket_dir(isolated_dir, ProtocolKind::Ibus);
         let state = SharedContextState::with_client(path, client);
 
-        // GTK3 sets ContentType(PASSWORD=5) once when creating a password GtkEntry.
-        state.content_purpose.store(5, Ordering::Relaxed);
+        // GTK3 sets ContentType(PASSWORD=8) once when creating a password GtkEntry.
+        state.content_purpose.store(
+            crate::ibus_types::IBusInputPurpose::Password as u32,
+            Ordering::Relaxed,
+        );
         assert!(state.is_sensitive());
 
         // Alt-Tab away (FocusOut) and return to the same widget without another SetContentType.

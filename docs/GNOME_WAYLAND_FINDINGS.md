@@ -9,7 +9,7 @@
 | Symptom | Affected Upstream IMEs | Root Cause | Verified Solution in `my-ime` |
 |---|---|---|---|
 | **1. `ㄱㄱ` shows only `ㄱ` until `Space` is pressed** (Chromium / Electron) | `fcitx5`, `ibus-hangul`, `my-ime` (pre-fix) | Mutter coalesces `Commit("ㄱ") + UpdatePreedit("ㄱ")` inside one `ProcessKeyEvent` into **1** `zwp_text_input_v3.done()`; Chromium/Electron (`ZwpTextInputWrapperV3`) drops the identical 2nd `"ㄱ"` | Defer identical `UpdatePreedit` past `ProcessKeyEvent` return; flush on client `SetSurroundingText`/`SetCursorLocation` ack (**1–4ms**, 16ms fallback) → splits into **2 `done()`** frames |
-| **2. Address/search bar flicker on `ㄱㄴㄷ` & `Space`** (Flatpak Zen / Firefox) | `my-ime` (debug / unbatched), occasionally `ibus-hangul`; **not** `fcitx5` | Slow per-signal `.await` serialization (~220µs), pre-commit clear, or trailing `HidePreeditText` during `ProcessKeyEvent` splits Mutter's output into multiple `done()` frames | Pre-marshal `zbus::Message` batch under a single `EngineInner` lock (release build: **13–20µs** gap) + `CommitText` before `UpdatePreeditText("", 0, false, 0)` without trailing `HidePreeditText` → **1 atomic `done()`** |
+| **2. Address/search bar flicker on `ㄱㄴㄷ`, `ㄱㄱ`, & `Space`** (Flatpak Zen / Firefox) | `my-ime` (debug / unbatched), occasionally `ibus-hangul`; **not** `fcitx5` | Four compounding causes: (a) 2 separate `sendmsg` syscalls (`p50=46µs, max=289µs`) racing Mutter's `done_idle_cb` (`G_PRIORITY_DEFAULT_IDLE=200`), (b) `zbus` default `spawn = true` reordering lifecycle/key calls, (c) `spawn_blocking` thread-hop jitter (`p50=131µs, max=3.77ms`), (d) missing `ActiveSurroundingText` property causing 100% of `ㄱㄱ` deferred preedits to hit the 16ms `FallbackTimer` | Serial-tagged `WriteBatcher` (`BatchingWriteHalf`, 1 `sendmsg`, 0µs gap) + `#[interface(spawn = false)]` FIFO dispatch + direct `InputClient` on `current_thread` (no `spawn_blocking`) + `ActiveSurroundingText = true` / `RequireSurroundingText` + `CommitText` before `UpdatePreeditText("", 0, false, 0)` without trailing `HidePreeditText` |
 | **3. Holding `BackSpace` on `"ㅌㅌㅌㅌㅌ가"` stalls after `ㅏ → ㄱ`** | `fcitx5`, `my-ime` (pre-fix) | Once `ProcessKeyEvent` transitions `handled: true → false` mid-hold, Mutter drops remaining compositor-driven repeat ticks instead of forwarding via `wl_keyboard` | `ConsumedRepeatTracker` detects `handled: true → false` repeat ticks and emits balanced `ForwardKeyEvent(PRESS)` + `ForwardKeyEvent(RELEASE)` (raw evdev keycode + `IBUS_FORWARD_MASK` loop guard) |
 
 ---
@@ -80,14 +80,63 @@ Scope strictly to `commit.is_some() && prev_preedit == Some(new_preedit)` (`!new
 | `fcitx5` | **26µs** (`Commit → UpdatePreedit`) | **17µs** (`Commit → UpdatePreedit("", false, 0)`) | No | None |
 | `ibus-hangul` | **12µs** (`UpdatePreedit("") → Commit → UpdatePreedit`) | **205µs** (`Commit → UpdatePreedit("", false, 0)`) | No | Occasional on `Space` |
 | `my-ime` (debug, per-signal `.await`) | **219µs** | **288µs** (+ extra `HidePreeditText`) | Yes | Noticeable vanish/reflow |
-| **`my-ime` (release, pre-marshaled batch)** | **13–20µs** | **14µs** | No | **None** |
+| `my-ime` (release, pre-marshaled, 2 `sendmsg`) | **46µs p50** (12–289µs tail) | **14–45µs** | No | Very occasional on load / `ㄱㄱ` 17ms fallback |
+| **`my-ime` (release, `WriteBatcher` 1 `sendmsg` + `spawn=false` + direct IPC + `ActiveSurroundingText`)** | **0µs** (1 atomic `sendmsg`) | **0µs** (1 atomic `sendmsg`) | No | **Minimal (bounded only by upstream `ibus-daemon` 2nd-hop GDBus relay)** |
+
+### Deep Root-Cause Analysis of Residual Occasional Flicker
+Disassembly of `/usr/lib64/libmutter-51.so.0` and `/usr/bin/ibus-daemon` plus live `MY_IME_DEBUG=1` session logs (23,918 lines) revealed **four** engine-side causes and **one** upstream architectural ceiling:
+
+1. **Two-`sendmsg` split racing Mutter's `done_idle_cb` (`G_PRIORITY_DEFAULT_IDLE = 200`):**
+   - Mutter 51 coalesces `commit` + `set_preedit_text` via `done_idle_cb` (priority `200`), while `gnome-shell` dispatches incoming GDBus signals at priority `0`.
+   - Separate `conn.send(CommitText).await` + `conn.send(UpdatePreeditText).await` calls produced a **46µs p50 / 152µs p90 / 289µs max** wire gap (`/tmp/ibus-wire-stage2.log`), allowing `done_idle_cb` to fire between them under load.
+   - **Fix (`bus.rs`):** `BatchingWriteHalf` + serial-tagged `WriteBatcher::send_batch` coalesces `[CommitText, UpdatePreeditText]` (and `ForwardKeyEvent` pairs) into **ONE single `sendmsg` syscall** (0µs gap) with zero risk of concurrent message interleaving or buffer leaks.
+2. **`zbus` default `spawn = true` out-of-order dispatch:**
+   - Live traces caught `FocusIn` overtaking `FocusOut`/`Reset` (`zbus` spawned a separate Tokio task per D-Bus method call, racing on `EngineInner`'s mutex).
+   - **Fix (`engine.rs`, `factory.rs`):** `#[interface(..., spawn = false)]` on all IBus interfaces enforces strict D-Bus wire FIFO ordering and eliminates per-call task spawn jitter.
+3. **`spawn_blocking` OS thread-pool jitter (`p50=131µs, max=3.77ms`):**
+   - Every `ProcessKeyEvent` (Press + Release) and `SetCursorLocation` hopped to a Tokio blocking thread and back via eventfd, causing up to **3.77ms** stalls.
+   - **Fix (`engine.rs`, `main.rs`):** Single-threaded `#[tokio::main(flavor = "current_thread")]` calling `InputClient` directly (retaining its 50ms Fail-Open timeout) + `last_cursor_rect` deduplication.
+4. **Missing `ActiveSurroundingText` & `ContentType` D-Bus properties:**
+   - `/usr/bin/ibus-daemon` queries `Properties.Get("org.freedesktop.IBus.Engine", "ActiveSurroundingText")` (expects `b`) at `CreateEngine` time and delivers content type via `Properties.Set("ContentType", (uu))` (never calling `SetContentType`).
+   - Without `ActiveSurroundingText = true`, `SetSurroundingText` fired **0 times** across 7 consecutive restarts, forcing **100% (295/295)** of identical preedit repeats (`ㄱㄱ`, `ㄴㄴ`, `ㅋㅋ`, etc.) to wait for the **16ms (17ms actual) `FallbackTimer`** — a full 60Hz frame of vanished preedit in Zen.
+   - **Fix (`engine.rs`):** Expose `ActiveSurroundingText -> true`, `FocusId -> false`, `RequireSurroundingText` signal on `Enable`, and write-only `ContentType: (u32, u32)` property alongside `SetContentType`.
+5. **Upstream `ibus-daemon` 2nd-hop architectural ceiling (empirically proven in Stage 3 `WAYLAND_DEBUG=1`):**
+   - Even with 0µs engine → `ibus-daemon` gap (`batching=true`, `spawn=false`, direct IPC), `ibus-daemon` relays `CommitText` and `UpdatePreeditTextWithMode` to `gnome-shell` via two separate `g_dbus_connection_emit_signal()` calls on GLib's `GDBusWorker` thread.
+   - **Stage 3 Live Proof (`/tmp/zen-wayland-stage3.log`, 2,963 lines, `"ㄱㄴ "` × ~52 repetitions = 107 `commit_string` transactions):**
+     - **97 / 107 (90.7%)**: Coalesced into 1 atomic `done()` (`['pre(nil)', 'commit', 'pre', 'done']`) → zero flicker.
+     - **10 / 107 (9.3% — matching the observed ~1-in-10 irregular flicker)**: Mutter's `done_idle_cb` fired **after `CommitText` but before `UpdatePreeditTextWithMode` arrived** from `ibus-daemon`'s 2nd hop (3× on `ㄱ → ㄴ`, 7× on `ㄴ + Space`).
+     - Because `focus->preedit_text` in Mutter still held the **old** syllable during `done #1`, Mutter re-echoed the stale preedit in `done #1`, causing Zen to momentarily render **`"ㄱㄱ"`** or **`"ㄴㄴ"`** for ~2.8–5.8ms until Zen returned to `wl_display_dispatch()` and read `done #2` (same serial):
+       ```text
+       # ㄱ → ㄴ split (L141–L153, serial 11):
+       [3867509.642] preedit_string(nil, 0, 0)
+       [3867509.662] commit_string("ㄱ")
+       [3867509.757] preedit_string("ㄱ", 3, 3)   # stale preedit echo -> Zen draws "ㄱㄱ"
+       [3867509.761] done(11)                     # done #1
+       [3867512.283]  -> commit()                 # Zen finishes processing done #1 (+2.52ms)
+       [3867513.346] preedit_string("ㄴ", 3, 3)   # queued right after done #1, read +3.59ms later
+       [3867513.349] done(11)                     # done #2 (same serial!) -> snaps to "ㄱㄴ"
+
+       # ㄴ + Space split (L428–L442, serial 37):
+       [3870346.571] preedit_string(nil, 0, 0)
+       [3870346.579] commit_string("ㄴ")
+       [3870346.581] preedit_string("ㄴ", 3, 3)   # stale preedit echo -> Zen draws "ㄴㄴ"
+       [3870346.584] done(37)                     # done #1
+       [3870348.827]  -> commit()                 # Zen finishes processing done #1 (+2.24ms)
+       [3870350.431] preedit_string(nil, 0, 0)    # read +3.86ms later -> extra "ㄴ" vanishes
+       [3870350.443] done(37)                     # done #2 (same serial!)
+       [3870352.772] wl_keyboard.key(57, 1)       # Space press (52x Space median: +2.10ms)
+       ```
+     - **Definitive diagnosis:** This 9.3% split is **100% caused by `ibus-daemon`'s 2-signal `g_dbus_connection_emit_signal()` relay racing Mutter's `done_idle_cb`** (NOT Zen VSync, NOT `my-ime-daemon`, and NOT `my-ime-ibus-engine`'s `sendmsg` gap, which is already 0µs).
+     - Eliminating that final ~9% floor is impossible inside an `ibus-daemon` engine plugin (even C `ibus-hangul` hits it); it can only be removed by bypassing `ibus-daemon` (e.g., direct `org.freedesktop.IBus` portal + `WriteBatcher`, or upstream GNOME Shell adopting `EffectivePostProcessKeyEvent` / `zwp_input_method_v2`).
 
 ### Verified Fix
-1. Consolidate per-engine mutable state (`client`, `last_preedit`, `consumed_repeat`, `deferred_preedit`) under a single `AsyncMutex<EngineInner>` for strict FIFO ordering.
-2. Pre-serialize all `zbus::Message` wire frames (`build_action_messages`) **before** calling `conn.send(...)` on the first signal.
-3. For normal syllable transitions (`ㄱ → ㄴ`) and flushes (`Space`/`BackSpace`), send `CommitText` first, then `UpdatePreeditText` (clear uses `mode = IBUS_ENGINE_PREEDIT_CLEAR (0)`, **no** trailing `HidePreeditText` during `ProcessKeyEvent`).
-4. Keep `HidePreeditText` strictly for lifecycle silent resets (`Reset`, `FocusOut`, `Disable`) and fail-open clears.
-5. Always benchmark and run the **release** binary (`target/release/my-ime-ibus-engine`).
+1. Consolidate per-engine mutable state (`client`, `last_preedit`, `consumed_repeat`, `deferred_preedit`, `last_cursor_rect`) under a single `AsyncMutex<EngineInner>` on `#[tokio::main(flavor = "current_thread")]` with `#[interface(..., spawn = false)]` for strict D-Bus wire FIFO ordering.
+2. Pre-serialize all `zbus::Message` wire frames (`build_action_messages`) and flush multi-signal batches in **ONE `sendmsg` syscall** via serial-tagged `WriteBatcher` (`BatchingWriteHalf`).
+3. Call `InputClient` directly without `spawn_blocking` thread hops and deduplicate unchanged `SetCursorLocation` rectangles.
+4. Expose `ActiveSurroundingText` (`true`), `FocusId` (`false`), `RequireSurroundingText` (emitted on `Enable`), and `ContentType` (`(uu)` write-only property) matching `/usr/bin/ibus-daemon`.
+5. For normal syllable transitions (`ㄱ → ㄴ`) and flushes (`Space`/`BackSpace`), send `CommitText` first, then `UpdatePreeditText` (clear uses `mode = IBUS_ENGINE_PREEDIT_CLEAR (0)`, **no** trailing `HidePreeditText` during `ProcessKeyEvent`).
+6. Keep `HidePreeditText` strictly for lifecycle silent resets (`Reset`, `FocusOut`, `Disable`) and fail-open clears.
+7. Always benchmark and run the **release** binary (`target/release/my-ime-ibus-engine`).
 
 ---
 
@@ -113,4 +162,4 @@ When `"ㅌㅌㅌㅌㅌ가"` (`가` composing) is active and `BackSpace` is held:
 
 - **GNOME isolation:** All three GNOME/Mutter workarounds live strictly inside `crates/frontend-ibus-engine`. `crates/frontend-ibus` (non-GNOME standalone IBus server) only received safe `last_preedit` tracking and `MY_IME_DEBUG` tracing; `crates/engine` and `crates/daemon` required **zero changes**.
 - **Layout field (`"default"`):** Setting `IBusEngineDesc` layout to `"default"` (matching `ibus-hangul`) avoids harmless XWayland `setxkbmap` warnings when activating `my-ime` on Wayland.
-- **Opt-in tracing (`MY_IME_DEBUG=1`):** Zero-overhead tracing (`MY_IME_LOG=stderr` or file path) with monotonic `+ms` timestamps, microsecond `dt`, action/deferred summaries, and automatic redaction for `PASSWORD(5)`/`PIN(6)` fields.
+- **Opt-in tracing (`MY_IME_DEBUG=1`):** Zero-overhead tracing (`MY_IME_LOG=stderr` or file path) with monotonic `+ms` timestamps, microsecond `dt`, action/deferred summaries, and automatic redaction for `PASSWORD(8)`/`PIN(9)` fields.

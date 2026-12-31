@@ -4,7 +4,7 @@
 //! - `org.freedesktop.IBus.Engine` (key/focus/preedit/cursor methods + signals)
 //! - `org.freedesktop.IBus.Service` (`Destroy` lifecycle method)
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
 use zbus::{interface, Connection, Message, ObjectServer};
 
+use crate::bus::WriteBatcher;
 use crate::ibus_types::{
     build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_engine_actions,
     plan_fail_open_clear, plan_silent_reset_actions, ConsumedRepeatTracker, EngineAction,
@@ -43,6 +44,7 @@ struct EngineInner {
     consumed_repeat: ConsumedRepeatTracker,
     deferred_preedit: Option<DeferredPreedit>,
     deferred_gen: u64,
+    last_cursor_rect: Option<(i32, i32, i32, i32)>,
 }
 
 /// Shared per-engine state accessed by both `org.freedesktop.IBus.Engine`
@@ -51,12 +53,15 @@ struct EngineInner {
 pub struct SharedEngineState {
     path: OwnedObjectPath,
     inner: Arc<AsyncMutex<EngineInner>>,
-    /// Tracks `IBusInputPurpose` from `SetContentType` to bypass PASSWORD(5)/PIN(6) fields.
+    batcher: WriteBatcher,
+    /// Lock-free fast-path flag mirroring `inner.deferred_preedit.is_some()`.
+    has_deferred: Arc<AtomicBool>,
+    /// Tracks `IBusInputPurpose` from `SetContentType`/`ContentType` to bypass PASSWORD(8)/PIN(9) fields.
     content_purpose: Arc<AtomicU32>,
 }
 
 impl SharedEngineState {
-    pub fn new(path: OwnedObjectPath) -> Self {
+    pub fn new(path: OwnedObjectPath, batcher: WriteBatcher) -> Self {
         Self {
             path,
             inner: Arc::new(AsyncMutex::new(EngineInner {
@@ -65,18 +70,21 @@ impl SharedEngineState {
                 consumed_repeat: ConsumedRepeatTracker::default(),
                 deferred_preedit: None,
                 deferred_gen: 0,
+                last_cursor_rect: None,
             })),
+            batcher,
+            has_deferred: Arc::new(AtomicBool::new(false)),
             content_purpose: Arc::new(AtomicU32::new(0)),
         }
     }
 
-    async fn flush_deferred_preedit(
+    async fn flush_deferred_preedit_locked(
         &self,
+        inner: &mut EngineInner,
         conn: &Connection,
         expected_gen: Option<u64>,
         trigger: &str,
     ) {
-        let mut inner = self.inner.lock().await;
         let should_flush = match inner.deferred_preedit.as_ref() {
             Some(deferred) => expected_gen.is_none_or(|g| deferred.generation == g),
             None => false,
@@ -87,6 +95,7 @@ impl SharedEngineState {
         let Some(deferred) = inner.deferred_preedit.take() else {
             return;
         };
+        self.has_deferred.store(false, Ordering::Release);
         if let Err(err) = conn.send(&deferred.message).await {
             log_warn!("failed to send deferred UpdatePreeditText: {err}");
             return;
@@ -99,6 +108,20 @@ impl SharedEngineState {
         inner.last_preedit = Some(deferred.text);
     }
 
+    async fn flush_deferred_preedit(
+        &self,
+        conn: &Connection,
+        expected_gen: Option<u64>,
+        trigger: &str,
+    ) {
+        if !self.has_deferred.load(Ordering::Acquire) {
+            return;
+        }
+        let mut inner = self.inner.lock().await;
+        self.flush_deferred_preedit_locked(&mut inner, conn, expected_gen, trigger)
+            .await;
+    }
+
     async fn destroy_engine(&self, object_server: &ObjectServer) {
         let removed_client = {
             let mut inner = self.inner.lock().await;
@@ -106,11 +129,11 @@ impl SharedEngineState {
             inner.consumed_repeat.reset();
             inner.deferred_preedit = None;
             inner.deferred_gen = inner.deferred_gen.wrapping_add(1);
+            inner.last_cursor_rect = None;
+            self.has_deferred.store(false, Ordering::Release);
             inner.client.take()
         };
-        if let Some(client) = removed_client {
-            let _ = tokio::task::spawn_blocking(move || drop(client)).await;
-        }
+        drop(removed_client);
 
         let _ = object_server.remove::<IBusEngine, _>(&self.path).await;
         let _ = object_server
@@ -201,16 +224,17 @@ impl IBusEngine {
     }
 
     async fn send_messages(
+        &self,
         emitter: &SignalEmitter<'_>,
         messages: &[Message],
     ) -> zbus::fdo::Result<()> {
-        let conn = emitter.connection();
-        for msg in messages {
-            conn.send(msg).await.map_err(|err| {
+        self.state
+            .batcher
+            .send_batch(emitter.connection(), messages)
+            .await
+            .map_err(|err| {
                 zbus::fdo::Error::Failed(format!("failed to send IBus Engine signal: {err}"))
-            })?;
-        }
-        Ok(())
+            })
     }
 
     async fn emit_response_signals(
@@ -225,6 +249,7 @@ impl IBusEngine {
         if daemon_disconnected || resp.commit.is_some() || resp.preedit.is_some() {
             inner.deferred_preedit = None;
             inner.deferred_gen = inner.deferred_gen.wrapping_add(1);
+            self.state.has_deferred.store(false, Ordering::Release);
         }
 
         let was_visible = inner.last_preedit.is_some();
@@ -240,7 +265,7 @@ impl IBusEngine {
         };
 
         let messages = build_action_messages(emitter.path(), &planned.immediate)?;
-        Self::send_messages(emitter, &messages).await?;
+        self.send_messages(emitter, &messages).await?;
         let next_visible = planned.next_preedit.is_some();
         inner.last_preedit = planned.next_preedit;
 
@@ -260,6 +285,7 @@ impl IBusEngine {
                     text: deferred_text.clone(),
                     message,
                 });
+                self.state.has_deferred.store(true, Ordering::Release);
                 let state = self.state.clone();
                 let conn = emitter.connection().clone();
                 tokio::spawn(async move {
@@ -288,6 +314,7 @@ impl IBusEngine {
     ) -> zbus::fdo::Result<()> {
         let pending_deferred = inner.deferred_preedit.take();
         inner.deferred_gen = inner.deferred_gen.wrapping_add(1);
+        self.state.has_deferred.store(false, Ordering::Release);
 
         let was_visible = inner.last_preedit.is_some();
         let (mut actions, next_preedit) =
@@ -307,7 +334,7 @@ impl IBusEngine {
             next_visible
         );
         let messages = build_action_messages(emitter.path(), &actions)?;
-        Self::send_messages(emitter, &messages).await?;
+        self.send_messages(emitter, &messages).await?;
         inner.last_preedit = next_preedit;
         Ok(())
     }
@@ -319,26 +346,38 @@ impl IBusEngine {
     ) -> zbus::fdo::Result<()> {
         let mut inner = self.state.inner.lock().await;
         inner.consumed_repeat.reset();
-        let resp = match inner.client.take() {
-            Some(mut client) => {
-                let (client, resp) = tokio::task::spawn_blocking(move || {
-                    let resp = client.reset();
-                    (client, resp)
-                })
-                .await
-                .map_or_else(|_| (None, KeyResponse::bypass()), |(c, r)| (Some(c), r));
-                inner.client = client;
-                resp
-            }
-            None => KeyResponse::bypass(),
-        };
+        inner.last_cursor_rect = None;
+        let resp = inner
+            .client
+            .as_mut()
+            .map_or_else(KeyResponse::bypass, InputClient::reset);
 
         self.emit_silent_reset_signals(emitter, &mut inner, &resp, reason)
             .await
     }
+
+    async fn apply_content_type(
+        &self,
+        purpose: u32,
+        hints: u32,
+        emitter: &SignalEmitter<'_>,
+        source: &str,
+    ) {
+        log_debug!(
+            "{} {source}: purpose={purpose} hints=0x{hints:x}",
+            self.state.path
+        );
+        let prev = self.state.content_purpose.swap(purpose, Ordering::Relaxed);
+        if !is_sensitive_purpose(prev) && is_sensitive_purpose(purpose) {
+            let _ = self.silent_reset(emitter, source).await;
+        }
+    }
 }
 
-#[interface(name = "org.freedesktop.IBus.Engine")]
+/// `spawn = false` preserves strict D-Bus wire FIFO ordering across `FocusOut`,
+/// `Reset`, `FocusIn`, `SetCursorLocation`, `SetSurroundingText`, and
+/// `ProcessKeyEvent` without per-call task spawn jitter.
+#[interface(name = "org.freedesktop.IBus.Engine", spawn = false)]
 impl IBusEngine {
     #[zbus(name = "ProcessKeyEvent")]
     async fn process_key_event(
@@ -357,7 +396,7 @@ impl IBusEngine {
             return Ok(false);
         }
 
-        // Password (5) and PIN (6) fields MUST always bypass IME processing immediately.
+        // Password (8) and PIN (9) fields MUST always bypass IME processing immediately.
         let purpose = self.state.content_purpose.load(Ordering::Relaxed);
         if is_sensitive_purpose(purpose) {
             self.state.inner.lock().await.consumed_repeat.reset();
@@ -372,23 +411,13 @@ impl IBusEngine {
         let (modifiers, pressed) = parse_ibus_state(state);
 
         // Hold single engine lock across IPC + signal emission to guarantee FIFO signal order.
+        // Calling `InputClient` directly on `current_thread` avoids `spawn_blocking` OS
+        // thread-pool wakeups (~100us-3.7ms jitter) while keeping its 50ms Fail-Open timeout.
         let mut inner = self.state.inner.lock().await;
-        let (resp, daemon_disconnected) = match inner.client.take() {
-            Some(mut client) => {
-                let (client, resp, disconnected) = tokio::task::spawn_blocking(move || {
-                    let resp = client.key_event(keycode, keyval, modifiers, pressed);
-                    let disconnected = !client.is_connected();
-                    (client, resp, disconnected)
-                })
-                .await
-                .map_or_else(
-                    |err| {
-                        log_warn!("ProcessKeyEvent task error: {err}");
-                        (None, KeyResponse::bypass(), true)
-                    },
-                    |(c, r, d)| (Some(c), r, d),
-                );
-                inner.client = client;
+        let (resp, daemon_disconnected) = match inner.client.as_mut() {
+            Some(client) => {
+                let resp = client.key_event(keycode, keyval, modifiers, pressed);
+                let disconnected = !client.is_connected();
                 (resp, disconnected)
             }
             None => (KeyResponse::bypass(), true),
@@ -418,7 +447,7 @@ impl IBusEngine {
                 press_state,
                 release_state,
             )?;
-            Self::send_messages(&emitter, &msgs).await?;
+            self.send_messages(&emitter, &msgs).await?;
             let dt_us = started_at.map_or(0, |t| t.elapsed().as_micros());
             log_debug!(
                 "{} ProcessKeyEvent: keyval=0x{keyval:x} keycode={keycode} state=0x{state:x} mods={modifiers:?} pressed={pressed} dt={dt_us}us -> forwarded repeat (PRESS+RELEASE) visible={was_visible}->{next_visible}",
@@ -442,15 +471,8 @@ impl IBusEngine {
     async fn focus_in(&self) {
         log_debug!("{} FocusIn", self.state.path);
         let mut inner = self.state.inner.lock().await;
-        if let Some(mut client) = inner.client.take() {
-            if let Ok(c) = tokio::task::spawn_blocking(move || {
-                client.focus_in();
-                client
-            })
-            .await
-            {
-                inner.client = Some(c);
-            }
+        if let Some(client) = inner.client.as_mut() {
+            client.focus_in();
         }
     }
 
@@ -464,19 +486,11 @@ impl IBusEngine {
 
         let mut inner = self.state.inner.lock().await;
         inner.consumed_repeat.reset();
-        let resp = match inner.client.take() {
-            Some(mut client) => {
-                let (client, resp) = tokio::task::spawn_blocking(move || {
-                    let resp = client.focus_out();
-                    (client, resp)
-                })
-                .await
-                .map_or_else(|_| (None, KeyResponse::bypass()), |(c, r)| (Some(c), r));
-                inner.client = client;
-                resp
-            }
-            None => KeyResponse::bypass(),
-        };
+        inner.last_cursor_rect = None;
+        let resp = inner
+            .client
+            .as_mut()
+            .map_or_else(KeyResponse::bypass, InputClient::focus_out);
 
         self.emit_silent_reset_signals(&emitter, &mut inner, &resp, "FocusOut")
             .await
@@ -491,8 +505,11 @@ impl IBusEngine {
     }
 
     #[zbus(name = "Enable")]
-    async fn enable(&self) {
+    async fn enable(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         log_info!("enabled IBus Engine {}", self.state.path);
+        // Notify ibus-daemon / client on engine activation so SetSurroundingText
+        // starts flowing immediately even when switching engines mid-focus.
+        let _ = Self::require_surrounding_text(&emitter).await;
     }
 
     #[zbus(name = "Disable")]
@@ -520,19 +537,24 @@ impl IBusEngine {
         h: i32,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) {
-        self.state
-            .flush_deferred_preedit(emitter.connection(), None, "SetCursorLocation")
-            .await;
         let mut inner = self.state.inner.lock().await;
-        if let Some(mut client) = inner.client.take() {
-            if let Ok(c) = tokio::task::spawn_blocking(move || {
-                client.set_cursor_rect(x, y, w, h);
-                client
-            })
-            .await
-            {
-                inner.client = Some(c);
-            }
+        if self.state.has_deferred.load(Ordering::Acquire) {
+            self.state
+                .flush_deferred_preedit_locked(
+                    &mut inner,
+                    emitter.connection(),
+                    None,
+                    "SetCursorLocation",
+                )
+                .await;
+        }
+        let rect = (x, y, w, h);
+        if inner.last_cursor_rect == Some(rect) {
+            return;
+        }
+        inner.last_cursor_rect = Some(rect);
+        if let Some(client) = inner.client.as_mut() {
+            client.set_cursor_rect(x, y, w, h);
         }
     }
 
@@ -543,14 +565,33 @@ impl IBusEngine {
         hints: u32,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) {
-        log_debug!(
-            "{} SetContentType: purpose={purpose} hints=0x{hints:x}",
-            self.state.path
-        );
-        let prev = self.state.content_purpose.swap(purpose, Ordering::Relaxed);
-        if !is_sensitive_purpose(prev) && is_sensitive_purpose(purpose) {
-            let _ = self.silent_reset(&emitter, "SetContentType").await;
-        }
+        self.apply_content_type(purpose, hints, &emitter, "SetContentType")
+            .await;
+    }
+
+    /// Official `ibus-daemon` delivers content type via `Properties.Set("ContentType", (uu))`.
+    #[zbus(property, name = "ContentType")]
+    async fn set_content_type_property(
+        &self,
+        content_type: (u32, u32),
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) {
+        self.apply_content_type(content_type.0, content_type.1, &emitter, "ContentType")
+            .await;
+    }
+
+    /// Queried by `ibus-daemon` (`bus_engine_proxy_new`) to enable forwarding
+    /// `SetSurroundingText` callbacks so deferred identical preedits flush in 1–4ms
+    /// instead of falling back to the 16ms 1-frame timer.
+    #[zbus(property)]
+    async fn active_surrounding_text(&self) -> bool {
+        true
+    }
+
+    /// Queried by `ibus-daemon` on engine startup; we use standard `FocusIn`/`FocusOut`.
+    #[zbus(property)]
+    async fn focus_id(&self) -> bool {
+        false
     }
 
     #[zbus(name = "SetSurroundingText")]
@@ -593,6 +634,9 @@ impl IBusEngine {
         keycode: u32,
         state: u32,
     ) -> zbus::Result<()>;
+
+    #[zbus(signal, name = "RequireSurroundingText")]
+    pub async fn require_surrounding_text(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 /// `org.freedesktop.IBus.Service` interface registered on `/org/freedesktop/IBus/Engine/<N>`.
@@ -609,7 +653,7 @@ impl IBusEngineService {
     }
 }
 
-#[interface(name = "org.freedesktop.IBus.Service")]
+#[interface(name = "org.freedesktop.IBus.Service", spawn = false)]
 impl IBusEngineService {
     #[zbus(name = "Destroy")]
     async fn destroy(&self, #[zbus(object_server)] object_server: &ObjectServer) {
@@ -632,9 +676,11 @@ mod tests {
     #[test]
     fn engine_and_service_interfaces_match_official_ibus_contract() {
         let path = OwnedObjectPath::try_from("/org/freedesktop/IBus/Engine/1").expect("valid path");
-        let state = SharedEngineState::new(path);
+        let state = SharedEngineState::new(path, WriteBatcher::new());
         let engine = IBusEngine::new(state.clone());
         let service = IBusEngineService::new(state);
+        assert!(!engine.spawn_tasks_for_methods());
+        assert!(!service.spawn_tasks_for_methods());
 
         let engine_xml = introspect_xml(&engine);
         assert!(engine_xml.contains(r#"interface name="org.freedesktop.IBus.Engine""#));
@@ -642,6 +688,12 @@ mod tests {
         assert!(engine_xml.contains(r#"method name="SetContentType""#));
         assert!(engine_xml.contains(r#"method name="SetSurroundingText""#));
         assert!(engine_xml.contains(r#"method name="PropertyActivate""#));
+        assert!(engine_xml.contains(r#"signal name="RequireSurroundingText""#));
+        assert!(
+            engine_xml.contains(r#"property name="ActiveSurroundingText" type="b" access="read""#)
+        );
+        assert!(engine_xml.contains(r#"property name="FocusId" type="b" access="read""#));
+        assert!(engine_xml.contains(r#"property name="ContentType" type="(uu)" access="write""#));
         // Destroy MUST live on org.freedesktop.IBus.Service, NOT org.freedesktop.IBus.Engine.
         assert!(!engine_xml.contains(r#"method name="Destroy""#));
 
@@ -699,7 +751,10 @@ mod tests {
         ];
         let msgs = build_action_messages(&path, &actions).expect("build action messages");
         assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[0].header().member().map(|m| m.as_str()), Some("CommitText"));
+        assert_eq!(
+            msgs[0].header().member().map(|m| m.as_str()),
+            Some("CommitText")
+        );
         assert_eq!(msgs[0].header().signature().to_string_no_parens(), "v");
         assert_eq!(
             msgs[1].header().member().map(|m| m.as_str()),

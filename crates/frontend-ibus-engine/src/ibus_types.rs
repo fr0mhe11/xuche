@@ -33,9 +33,54 @@ pub const IBUS_ENGINE_PREEDIT_COMMIT: u32 = 1;
 pub const IBUS_ATTR_TYPE_UNDERLINE: u32 = 1;
 pub const IBUS_ATTR_UNDERLINE_SINGLE: u32 = 1;
 
-// IBusInputPurpose values that must always bypass IME composition.
-pub const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 5;
-pub const IBUS_INPUT_PURPOSE_PIN: u32 = 6;
+/// Official `IBusInputPurpose` enum values (from `ibustypes.h` / `gi.repository.IBus.InputPurpose`).
+///
+/// Kept as a complete `#[repr(u32)]` enum so numeric values (`5=URL`, `6=EMAIL`,
+/// `8=PASSWORD`, `9=PIN`, `10=TERMINAL`) cannot be miscounted across updates.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IBusInputPurpose {
+    FreeForm = 0,
+    Alpha = 1,
+    Digits = 2,
+    Number = 3,
+    Phone = 4,
+    Url = 5,
+    Email = 6,
+    Name = 7,
+    Password = 8,
+    Pin = 9,
+    Terminal = 10,
+    Date = 11,
+    Time = 12,
+    DateTime = 13,
+}
+
+impl IBusInputPurpose {
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::FreeForm),
+            1 => Some(Self::Alpha),
+            2 => Some(Self::Digits),
+            3 => Some(Self::Number),
+            4 => Some(Self::Phone),
+            5 => Some(Self::Url),
+            6 => Some(Self::Email),
+            7 => Some(Self::Name),
+            8 => Some(Self::Password),
+            9 => Some(Self::Pin),
+            10 => Some(Self::Terminal),
+            11 => Some(Self::Date),
+            12 => Some(Self::Time),
+            13 => Some(Self::DateTime),
+            _ => None,
+        }
+    }
+
+    pub const fn is_sensitive(self) -> bool {
+        matches!(self, Self::Password | Self::Pin)
+    }
+}
 
 pub const ENGINE_BUS_NAME: &str = "org.freedesktop.IBus.MyIme";
 pub const ENGINE_NAME: &str = "my-ime";
@@ -103,10 +148,10 @@ impl ConsumedRepeatTracker {
 
 /// Returns `true` when the focused widget requests a password or PIN (must bypass IME).
 pub const fn is_sensitive_purpose(purpose: u32) -> bool {
-    matches!(
-        purpose,
-        IBUS_INPUT_PURPOSE_PASSWORD | IBUS_INPUT_PURPOSE_PIN
-    )
+    match IBusInputPurpose::from_raw(purpose) {
+        Some(p) => p.is_sensitive(),
+        None => false,
+    }
 }
 
 /// Translates an IBus `state` bitmask into `(protocol::Modifiers, pressed)`.
@@ -434,10 +479,26 @@ mod tests {
 
     #[test]
     fn sensitive_content_purpose_detection() {
-        assert!(!is_sensitive_purpose(0));
-        assert!(is_sensitive_purpose(IBUS_INPUT_PURPOSE_PASSWORD));
-        assert!(is_sensitive_purpose(IBUS_INPUT_PURPOSE_PIN));
-        assert!(!is_sensitive_purpose(7));
+        assert_eq!(IBusInputPurpose::from_raw(5), Some(IBusInputPurpose::Url));
+        assert_eq!(IBusInputPurpose::from_raw(6), Some(IBusInputPurpose::Email));
+        assert_eq!(
+            IBusInputPurpose::from_raw(8),
+            Some(IBusInputPurpose::Password)
+        );
+        assert_eq!(IBusInputPurpose::from_raw(9), Some(IBusInputPurpose::Pin));
+        assert_eq!(
+            IBusInputPurpose::from_raw(10),
+            Some(IBusInputPurpose::Terminal)
+        );
+
+        for raw in 0..=15 {
+            let expected = matches!(raw, 8 | 9);
+            assert_eq!(
+                is_sensitive_purpose(raw),
+                expected,
+                "unexpected sensitivity for IBusInputPurpose={raw}"
+            );
+        }
     }
 
     #[test]

@@ -53,19 +53,22 @@ fn standalone_exec_command() -> String {
         .unwrap_or_else(|| "my-ime-ibus-engine --ibus".to_string())
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mode = parse_run_mode(env::args());
     log_info!("my-ime-ibus-engine starting (mode={mode:?})");
 
-    let (conn, addr) = match connect_ibus_daemon().await {
+    let (conn, batcher, addr) = match connect_ibus_daemon().await {
         Ok(res) => res,
         Err(err) => {
             log_error!("{err}");
             return ExitCode::FAILURE;
         }
     };
-    log_info!("connected to ibus-daemon private D-Bus: {addr}");
+    log_info!(
+        "connected to ibus-daemon private D-Bus: {addr} (batching={})",
+        batcher.is_enabled()
+    );
 
     let shutdown = Arc::new(Notify::new());
 
@@ -73,7 +76,7 @@ async fn main() -> ExitCode {
     // at `/org/freedesktop/IBus/Factory` before requesting bus name or registering component.
     if let Err(err) = conn
         .object_server()
-        .at(FACTORY_OBJECT_PATH, IBusFactory::new())
+        .at(FACTORY_OBJECT_PATH, IBusFactory::new(batcher))
         .await
     {
         log_error!("failed to register org.freedesktop.IBus.Factory: {err}");

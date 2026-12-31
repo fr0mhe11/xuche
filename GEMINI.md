@@ -32,9 +32,10 @@ All four behaviors below were proven via live GNOME Shell 51 (`inputMethod.js`),
 
 ### 2.2 Zero Flicker in Firefox / Flatpak Zen Address Bar (`ㄱㄴㄷ`, `Space`)
 - **Root Cause:** Emitting `UpdatePreedit("")`/`HidePreeditText` *before* `CommitText`, emitting an extra `HidePreeditText` on `ProcessKeyEvent` flushes, or slow per-signal `.await` serialization (~220µs in debug builds) splits Mutter's output into multiple `zwp_text_input_v3.done()` frames, causing Zen's URL bar to blank/reflow for a frame.
-- **Verified Fix (`crates/frontend-ibus-engine/src/ibus_types.rs`, `engine.rs`):**
-  - Keep `EngineInner` behind a single `AsyncMutex` (strict FIFO ordering, one lock per `ProcessKeyEvent`).
-  - Pre-serialize all D-Bus `zbus::Message` wire frames (`build_action_messages`) **before** sending the first signal so `CommitText → UpdatePreeditText` land in 13–20µs and coalesce into **1 atomic `done()`**.
+- **Verified Fix (`crates/frontend-ibus-engine/src/bus.rs`, `ibus_types.rs`, `engine.rs`):**
+  - Run on `#[tokio::main(flavor = "current_thread")]` with `#[interface(..., spawn = false)]` and a single `AsyncMutex<EngineInner>` (strict D-Bus wire FIFO ordering, zero task-spawn reordering or `spawn_blocking` thread-hop jitter).
+  - Pre-serialize all D-Bus `zbus::Message` wire frames (`build_action_messages`) and coalesce multi-signal batches into **1 single `sendmsg` syscall** via serial-tagged `WriteBatcher` (`BatchingWriteHalf`) so `CommitText → UpdatePreeditText` hit `ibus-daemon` in one `recv()` (0µs gap) and coalesce into **1 atomic `done()`**.
+  - Expose `ActiveSurroundingText` (`true`), `FocusId` (`false`), and `RequireSurroundingText` (on `Enable`) so `ibus-daemon` always forwards `SetSurroundingText` (flushing deferred identical preedits in 1–4ms instead of hitting the 16ms 1-frame `FallbackTimer`).
   - For distinct transitions (`ㄱ → ㄴ`) and flushes (`Space`/`BackSpace`), send `CommitText` first, then `UpdatePreeditText` (for clear: `text=""`, `visible=false`, `mode=IBUS_ENGINE_PREEDIT_CLEAR (0)`, **no** trailing `HidePreeditText` during `ProcessKeyEvent`).
   - Keep `HidePreeditText` only on lifecycle silent resets (`Reset`/`FocusOut`/`Disable`) and fail-open clears.
   - **Important:** Always run the **release** binary (`target/release/my-ime-ibus-engine`) when evaluating flicker; debug builds inflate per-signal latency.
@@ -52,7 +53,7 @@ All four behaviors below were proven via live GNOME Shell 51 (`inputMethod.js`),
 - `ForwardKeyEvent` MUST use exact 3-argument signature `uuu`.
 - `Destroy` MUST live on `org.freedesktop.IBus.Service`, not `org.freedesktop.IBus.Engine`.
 - `IBusEngineDesc` layout field MUST be `"default"` (matches `ibus-hangul` and avoids XWayland `setxkbmap` warnings on Wayland).
-- `SetContentType` `PASSWORD (5)` / `PIN (6)` MUST immediately silent-reset and bypass IME processing (and redact debug logs).
+- `ContentType` (D-Bus write-only property `(uu)` used by `ibus-daemon`) and `SetContentType`: always use the full `IBusInputPurpose` enum (`0=FREE_FORM, 5=URL, 6=EMAIL, 8=PASSWORD, 9=PIN, 10=TERMINAL`) — **only** `PASSWORD (8)` and `PIN (9)` MUST silent-reset and bypass IME (with redacted debug logs). Never bypass `URL (5)` (browser omnibox), `EMAIL (6)`, `TERMINAL (10)`, `PRIVATE (0x800)`, or IBus `0x40` (`UPPERCASE_SENTENCES`, distinct from Wayland `HiddenText = 0x40`). See [docs/PARITY_AUDIT.md](docs/PARITY_AUDIT.md) Section 4 for the full cross-protocol table.
 
 ---
 

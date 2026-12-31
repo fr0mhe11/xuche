@@ -7,6 +7,7 @@ use tokio::sync::Notify;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{interface, ObjectServer};
 
+use crate::bus::WriteBatcher;
 use crate::engine::{IBusEngine, IBusEngineService, SharedEngineState};
 use crate::log::log_info;
 
@@ -16,17 +17,19 @@ const ENGINE_PATH_PREFIX: &str = "/org/freedesktop/IBus/Engine/";
 /// `org.freedesktop.IBus.Factory` interface at `/org/freedesktop/IBus/Factory`.
 pub struct IBusFactory {
     next_id: Arc<AtomicU64>,
+    batcher: WriteBatcher,
 }
 
 impl IBusFactory {
-    pub fn new() -> Self {
+    pub fn new(batcher: WriteBatcher) -> Self {
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
+            batcher,
         }
     }
 }
 
-#[interface(name = "org.freedesktop.IBus.Factory")]
+#[interface(name = "org.freedesktop.IBus.Factory", spawn = false)]
 impl IBusFactory {
     #[zbus(name = "CreateEngine")]
     async fn create_engine(
@@ -40,7 +43,7 @@ impl IBusFactory {
             zbus::fdo::Error::Failed(format!("invalid engine object path: {err}"))
         })?;
 
-        let state = SharedEngineState::new(path.clone());
+        let state = SharedEngineState::new(path.clone(), self.batcher.clone());
 
         // Register BOTH `org.freedesktop.IBus.Engine` and `org.freedesktop.IBus.Service`
         // BEFORE returning the ObjectPath to `ibus-daemon`.
@@ -76,7 +79,7 @@ impl IBusFactoryService {
     }
 }
 
-#[interface(name = "org.freedesktop.IBus.Service")]
+#[interface(name = "org.freedesktop.IBus.Service", spawn = false)]
 impl IBusFactoryService {
     #[zbus(name = "Destroy")]
     async fn destroy(&self, #[zbus(object_server)] object_server: &ObjectServer) {
@@ -105,8 +108,10 @@ mod tests {
 
     #[test]
     fn factory_and_service_interfaces_expose_expected_methods() {
-        let factory = IBusFactory::new();
+        let factory = IBusFactory::new(WriteBatcher::new());
         let factory_service = IBusFactoryService::new(Arc::new(Notify::new()));
+        assert!(!factory.spawn_tasks_for_methods());
+        assert!(!factory_service.spawn_tasks_for_methods());
 
         let factory_xml = introspect_xml(&factory);
         assert!(factory_xml.contains(r#"interface name="org.freedesktop.IBus.Factory""#));
