@@ -27,7 +27,17 @@ static gboolean my_ime_gtk4_filter_keypress(GtkIMContext *context, GdkEvent *eve
 
     MyImeKeyResponse resp =
         my_ime_client_key_event(self->client, keycode, keysym, modifiers, pressed);
-    return my_ime_gtk_apply_response(self, &resp);
+    if (my_ime_gtk_apply_response(self, &resp)) {
+        return TRUE;
+    }
+
+    if (self->fallback != NULL) {
+        g_object_ref(self);
+        gboolean fallback_handled = gtk_im_context_filter_keypress(self->fallback, event);
+        g_object_unref(self);
+        return fallback_handled;
+    }
+    return FALSE;
 }
 
 static void my_ime_gtk4_focus_in(GtkIMContext *context) {

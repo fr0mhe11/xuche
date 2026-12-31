@@ -12,6 +12,7 @@
 typedef struct _MyImeGtkContext {
     GtkIMContext parent_instance;
     MyImeClient *client;
+    GtkIMContext *fallback;
     gchar *preedit;
     gboolean preedit_visible;
 } MyImeGtkContext;
@@ -113,13 +114,38 @@ static inline gboolean my_ime_gtk_apply_response(MyImeGtkContext *self, MyImeKey
     return handled;
 }
 
+static void my_ime_gtk_fallback_commit_cb(
+    GtkIMContext *fallback,
+    const gchar *text,
+    gpointer user_data
+) {
+    (void)fallback;
+    MyImeGtkContext *self = (MyImeGtkContext *)user_data;
+    if (text != NULL && text[0] != '\0') {
+        g_signal_emit_by_name(self, "commit", text);
+    }
+}
+
 static inline void my_ime_gtk_common_init(MyImeGtkContext *self) {
     self->client = my_ime_client_new(MY_IME_PROTOCOL_GTK);
+    self->fallback = gtk_im_context_simple_new();
+    if (self->fallback != NULL) {
+        g_signal_connect(
+            self->fallback,
+            "commit",
+            G_CALLBACK(my_ime_gtk_fallback_commit_cb),
+            self
+        );
+    }
     self->preedit = g_strdup("");
     self->preedit_visible = FALSE;
 }
 
 static inline void my_ime_gtk_common_finalize(MyImeGtkContext *self) {
+    if (self->fallback != NULL) {
+        g_signal_handlers_disconnect_by_data(self->fallback, self);
+        g_clear_object(&self->fallback);
+    }
     my_ime_client_free(self->client);
     self->client = NULL;
     g_free(self->preedit);
@@ -129,16 +155,25 @@ static inline void my_ime_gtk_common_finalize(MyImeGtkContext *self) {
 
 static inline void my_ime_gtk_common_focus_in(MyImeGtkContext *self) {
     my_ime_client_focus_in(self->client);
+    if (self->fallback != NULL) {
+        gtk_im_context_focus_in(self->fallback);
+    }
 }
 
 static inline void my_ime_gtk_common_focus_out(MyImeGtkContext *self) {
     MyImeKeyResponse resp = my_ime_client_focus_out(self->client);
     (void)my_ime_gtk_apply_response(self, &resp);
+    if (self->fallback != NULL) {
+        gtk_im_context_focus_out(self->fallback);
+    }
 }
 
 static inline void my_ime_gtk_common_reset(MyImeGtkContext *self) {
     MyImeKeyResponse resp = my_ime_client_reset(self->client);
     (void)my_ime_gtk_apply_response(self, &resp);
+    if (self->fallback != NULL) {
+        gtk_im_context_reset(self->fallback);
+    }
 }
 
 static inline void my_ime_gtk_common_set_cursor_location(
