@@ -221,20 +221,21 @@ impl IcSyncMachine {
         let sync_commit = allow_sync_commit && self.sync_enabled;
 
         if let Some(text) = commit_text {
-            // Clear any wire-active preedit before committing, then draw follow-up preedit
-            // (e.g. 도깨비불) only after the client consumes the commit.
-            if self.preedit.supports_callbacks() {
-                self.outbound.push_back(OutboundOp::SetPreedit(String::new()));
-            }
+            // Emit XIM_COMMIT *before* updating or clearing wire preedit (matching
+            // fcitx5 On-The-Spot and frontend-ibus): keeps GTK3/Firefox
+            // `IsComposingOn=true` so Firefox performs an atomic composition commit
+            // instead of falling back to an async normal key event that leaves
+            // `mCompositionStart` stale and causes `SetCursorPosition` failures.
             self.outbound.push_back(OutboundOp::Commit {
                 text: text.to_string(),
                 synchronous: sync_commit,
             });
             if self.preedit.supports_callbacks() {
-                if let Some(preedit) = resp.preedit.as_deref().filter(|s| !s.is_empty()) {
-                    self.outbound
-                        .push_back(OutboundOp::SetPreedit(preedit.to_string()));
-                }
+                // Non-empty replaces active preedit in-place (no PreeditDone/Start);
+                // empty (or None when wire preedit is active) clears via PreeditDraw("") + PreeditDone.
+                let next_preedit = resp.preedit.as_deref().unwrap_or("");
+                self.outbound
+                    .push_back(OutboundOp::SetPreedit(next_preedit.to_string()));
             }
         } else if self.preedit.supports_callbacks() {
             if let Some(preedit) = resp.preedit.as_deref() {
@@ -440,7 +441,9 @@ mod tests {
         );
         assert_eq!(sm.drain_ready_requests(1, 1, t0).len(), 1); // Draw("간")
 
-        // 도깨비불: commit("가", sync=true) pauses BEFORE emitting PreeditStart("나").
+        // 도깨비불: commit("가", sync=true) emits FIRST while wire preedit is still active
+        // (matching fcitx5 On-The-Spot so Firefox commits atomically with IsComposingOn=true),
+        // pausing BEFORE emitting the in-place follow-up PreeditDraw("나").
         sm.enqueue_response(
             &KeyResponse {
                 handled: true,
@@ -452,11 +455,9 @@ mod tests {
             false,
         );
         let k_reqs = sm.drain_ready_requests(1, 1, t0);
-        assert_eq!(k_reqs.len(), 3); // Draw("") + Done + Commit("가", sync=true)
-        assert!(matches!(k_reqs[0], Request::PreeditDraw { .. }));
-        assert!(matches!(k_reqs[1], Request::PreeditDone { .. }));
+        assert_eq!(k_reqs.len(), 1); // Commit("가", sync=true) only — no premature PreeditDone!
         assert_eq!(
-            k_reqs[2],
+            k_reqs[0],
             Request::Commit {
                 input_method_id: 1,
                 input_context_id: 1,
@@ -467,23 +468,35 @@ mod tests {
             }
         );
         assert!(sm.is_waiting_sync());
-        // Wire preedit is NOT active yet because "나" has not been sent!
-        assert!(!sm.has_active_preedit());
+        // Wire preedit remains open on the client until follow-up Draw/Done is emitted.
+        assert!(sm.has_active_preedit());
 
         // Rapid Space arrives before SyncReply #1 -> queued in inbound.
         let space_ev = sample_key_event(KEY_PRESS_EVENT, 65);
         sm.push_inbound(space_ev);
         assert!(sm.drain_ready_requests(1, 1, t0).is_empty());
 
-        // SyncReply #1 -> drains PreeditStart + PreeditDraw("나") now!
+        // SyncReply #1 -> drains single in-place PreeditDraw("나") (NO PreeditStart/PreeditDone)!
         assert!(sm.on_sync_reply());
         let after_sync1 = sm.drain_ready_requests(1, 1, t0);
-        assert_eq!(after_sync1.len(), 2);
-        assert!(matches!(after_sync1[0], Request::PreeditStart { .. }));
-        assert!(matches!(after_sync1[1], Request::PreeditDraw { .. }));
+        assert_eq!(after_sync1.len(), 1);
+        assert_eq!(
+            after_sync1[0],
+            Request::PreeditDraw {
+                input_method_id: 1,
+                input_context_id: 1,
+                chg_first: 0,
+                chg_length: 1,
+                caret: 1,
+                preedit_string: utf8_to_compound_text("나"),
+                feedbacks: vec![Feedback::UNDERLINE],
+                status: PreeditDrawStatus::empty(),
+            }
+        );
         assert!(sm.has_active_preedit());
 
-        // Pop Space -> commit("나", sync=true) holds ForwardEvent(Space).
+        // Pop Space -> commit("나", sync=true) emits FIRST while preedit is active,
+        // holding PreeditDraw("") + PreeditDone + ForwardEvent(Space) behind SyncReply #2.
         let popped = sm.pop_inbound().expect("Space queued");
         sm.enqueue_response(
             &KeyResponse {
@@ -496,22 +509,39 @@ mod tests {
             false,
         );
         let space_commit = sm.drain_ready_requests(1, 1, t0);
-        assert_eq!(space_commit.len(), 3);
-        assert!(sm.is_waiting_sync());
-        assert!(!sm.has_active_preedit());
-
-        // SyncReply #2 -> emits ForwardEvent(Space, SYNCHRONOUS).
-        assert!(sm.on_sync_reply());
+        assert_eq!(space_commit.len(), 1);
         assert_eq!(
-            sm.drain_ready_requests(1, 1, t0),
-            vec![Request::ForwardEvent {
+            space_commit[0],
+            Request::Commit {
+                input_method_id: 1,
+                input_context_id: 1,
+                data: CommitData::Chars {
+                    commited: utf8_to_compound_text("나"),
+                    syncronous: true,
+                },
+            }
+        );
+        assert!(sm.is_waiting_sync());
+        assert!(sm.has_active_preedit());
+
+        // SyncReply #2 -> closes wire preedit (PreeditDraw("") + PreeditDone) and then
+        // forwards Space synchronously.
+        assert!(sm.on_sync_reply());
+        let after_sync2 = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(after_sync2.len(), 3);
+        assert!(matches!(after_sync2[0], Request::PreeditDraw { chg_length: 1, caret: 0, .. }));
+        assert!(matches!(after_sync2[1], Request::PreeditDone { .. }));
+        assert_eq!(
+            after_sync2[2],
+            Request::ForwardEvent {
                 input_method_id: 1,
                 input_context_id: 1,
                 serial_number: 0,
                 flag: ForwardEventFlag::SYNCHRONOUS,
                 xev: key_event_to_xim(&space_ev),
-            }]
+            }
         );
+        assert!(!sm.has_active_preedit());
         assert!(sm.is_waiting_sync());
 
         assert!(sm.on_sync_reply());
@@ -519,11 +549,40 @@ mod tests {
     }
 
     #[test]
-    fn unset_focus_while_preedit_queued_does_not_emit_spurious_preedit_done() {
-        // Regression test for P0-1: PreeditTracker stays synced to wire-emitted state.
+    fn unset_focus_while_preedit_queued_tracks_exact_wire_state() {
         let mut sm = IcSyncMachine::new(true, true);
         let t0 = Instant::now();
 
+        // Case 1: Unsent SetPreedit queued behind a ForwardEvent(sync=true) barrier
+        // must NOT cause reset_wire_preedit to emit a spurious PreeditDone.
+        let key_ev = sample_key_event(KEY_PRESS_EVENT, 38);
+        sm.enqueue_response(
+            &KeyResponse::bypass(),
+            Some(key_event_to_xim(&key_ev)),
+            true,
+            false,
+        );
+        let _ = sm.drain_ready_requests(1, 1, t0);
+        assert!(sm.is_waiting_sync());
+        assert!(!sm.has_active_preedit());
+
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("가".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        sm.clear_queues();
+        assert!(!sm.has_active_preedit());
+        assert!(sm.reset_wire_preedit(1, 1).is_empty());
+
+        // Case 2: During 도깨비불 Commit("가", sync=true), wire preedit "간" is STILL open
+        // on the client; UnsetFocus/ResetIC drops unsent "나" and closes the open wire
+        // preedit exactly once (no ghost preedit, no double PreeditDone).
         sm.enqueue_response(
             &KeyResponse {
                 handled: true,
@@ -537,7 +596,6 @@ mod tests {
         let _ = sm.drain_ready_requests(1, 1, t0);
         assert!(sm.has_active_preedit());
 
-        // 도깨비불 emits PreeditDone + Commit("가", sync=true); "나" stays queued unsent!
         sm.enqueue_response(
             &KeyResponse {
                 handled: true,
@@ -549,12 +607,84 @@ mod tests {
             false,
         );
         let _ = sm.drain_ready_requests(1, 1, t0);
+        assert!(sm.has_active_preedit());
+
+        sm.clear_queues();
+        let clear_reqs = sm.reset_wire_preedit(1, 1);
+        assert_eq!(clear_reqs.len(), 2);
+        assert!(matches!(clear_reqs[0], Request::PreeditDraw { chg_length: 1, caret: 0, .. }));
+        assert!(matches!(clear_reqs[1], Request::PreeditDone { .. }));
+        assert!(!sm.has_active_preedit());
+        assert!(sm.reset_wire_preedit(1, 1).is_empty());
+    }
+
+    #[test]
+    fn identical_commit_and_preedit_replaces_in_place_and_idle_commit_skips_preedit() {
+        let mut sm = IcSyncMachine::new(true, true);
+        let t0 = Instant::now();
+
+        // Commit when no wire preedit is active emits only Commit (no spurious PreeditDone).
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: Some("ㄱ".into()),
+                preedit: None,
+            },
+            None,
+            true,
+            false,
+        );
+        let idle_commit = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(idle_commit.len(), 1);
+        assert!(matches!(idle_commit[0], Request::Commit { .. }));
+        assert!(sm.on_sync_reply());
+        assert!(sm.drain_ready_requests(1, 1, t0).is_empty());
         assert!(!sm.has_active_preedit());
 
-        // UnsetFocus/ResetIC drops queued unsent "나" -> wire preedit is already closed,
-        // so reset_wire_preedit must emit ZERO spurious PreeditDraw/PreeditDone packets!
-        sm.clear_queues();
-        assert!(sm.reset_wire_preedit(1, 1).is_empty());
+        // Start preedit "ㄱ", then type second "ㄱ" (commit="ㄱ", preedit="ㄱ"):
+        // Commit first, then single in-place PreeditDraw("ㄱ") without PreeditDone/Start.
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("ㄱ".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        assert_eq!(sm.drain_ready_requests(1, 1, t0).len(), 2); // Start + Draw("ㄱ")
+
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: Some("ㄱ".into()),
+                preedit: Some("ㄱ".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        let commit_reqs = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(commit_reqs.len(), 1);
+        assert!(matches!(commit_reqs[0], Request::Commit { .. }));
+        assert!(sm.on_sync_reply());
+
+        let redraw_reqs = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(redraw_reqs.len(), 1);
+        assert_eq!(
+            redraw_reqs[0],
+            Request::PreeditDraw {
+                input_method_id: 1,
+                input_context_id: 1,
+                chg_first: 0,
+                chg_length: 1,
+                caret: 1,
+                preedit_string: utf8_to_compound_text("ㄱ"),
+                feedbacks: vec![Feedback::UNDERLINE],
+                status: PreeditDrawStatus::empty(),
+            }
+        );
     }
 
     #[test]
