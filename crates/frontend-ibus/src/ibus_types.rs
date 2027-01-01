@@ -14,8 +14,15 @@ pub const IBUS_MOD4_MASK: u32 = 1 << 6; // Super on X11/GDK
 pub const IBUS_SUPER_MASK: u32 = 1 << 26;
 pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
 
-// IBusPreeditFocusMode: commit preedit on focus-out (used by UpdatePreeditTextWithMode).
+// IBusPreeditFocusMode (used by UpdatePreeditTextWithMode).
+pub const IBUS_PREEDIT_CLEAR: u32 = 0;
 pub const IBUS_PREEDIT_COMMIT: u32 = 1;
+
+// IBus PostProcessKeyEvent `a(yv)` event tag bytes (from `libibus` `ibusinputcontext.c`).
+pub const POST_PROCESS_COMMIT: u8 = b'c';
+pub const POST_PROCESS_UPDATE_PREEDIT: u8 = b'u';
+pub const POST_PROCESS_UPDATE_PREEDIT_WITH_MODE: u8 = b'm';
+pub const POST_PROCESS_HIDE_PREEDIT: u8 = b'h';
 
 // IBusAttribute type/value constants for preedit underline styling.
 pub const IBUS_ATTR_TYPE_UNDERLINE: u32 = 1;
@@ -285,6 +292,61 @@ pub fn plan_flush_signals(
     } else {
         plan_signals(resp, prev_preedit)
     }
+}
+
+/// Encodes ordered `ContextSignal`s into IBus `PostProcessKeyEvent` `a(yv)` entries.
+///
+/// `libibus` (`ibus_input_context_post_process_key_event`) deserializes every
+/// entry's `v` payload via `ibus_serializable_deserialize_object` and checks
+/// `IBUS_IS_TEXT(obj)` *before* switching on the tag byte:
+/// - `'c'` (`Commit`): 1 entry `(b'c', IBusText(text))`
+/// - `'u'` (`UpdatePreedit`, `use_with_mode=false`): 2 entries
+///   `(b'u', IBusText(text, underline=visible))`, `(b'u', IBusText("{cursor_pos},{0|1}"))`
+/// - `'m'` (`UpdatePreedit`, `use_with_mode=true`): 2 entries
+///   `(b'm', IBusText(text, underline=visible))`, `(b'm', IBusText("{cursor_pos},{0|1},{mode}"))`
+/// - `'h'` (`HidePreedit`): 1 entry `(b'h', IBusText(""))`
+pub fn encode_post_process_events(
+    signals: &[ContextSignal],
+    use_with_mode: bool,
+) -> zbus::zvariant::Result<Vec<(u8, OwnedValue)>> {
+    let mut events = Vec::with_capacity(signals.len() * 2);
+    for sig in signals {
+        match sig {
+            ContextSignal::Commit(text) => {
+                let val = OwnedValue::try_from(build_ibus_text(text, false)?)?;
+                events.push((POST_PROCESS_COMMIT, val));
+            }
+            ContextSignal::UpdatePreedit {
+                text,
+                cursor_pos,
+                visible,
+            } => {
+                let text_val = OwnedValue::try_from(build_ibus_text(text, *visible)?)?;
+                let vis_num = u8::from(*visible);
+                if use_with_mode {
+                    let mode = if *visible {
+                        IBUS_PREEDIT_COMMIT
+                    } else {
+                        IBUS_PREEDIT_CLEAR
+                    };
+                    let meta = format!("{cursor_pos},{vis_num},{mode}");
+                    let meta_val = OwnedValue::try_from(build_ibus_text(&meta, false)?)?;
+                    events.push((POST_PROCESS_UPDATE_PREEDIT_WITH_MODE, text_val));
+                    events.push((POST_PROCESS_UPDATE_PREEDIT_WITH_MODE, meta_val));
+                } else {
+                    let meta = format!("{cursor_pos},{vis_num}");
+                    let meta_val = OwnedValue::try_from(build_ibus_text(&meta, false)?)?;
+                    events.push((POST_PROCESS_UPDATE_PREEDIT, text_val));
+                    events.push((POST_PROCESS_UPDATE_PREEDIT, meta_val));
+                }
+            }
+            ContextSignal::HidePreedit => {
+                let val = OwnedValue::try_from(build_ibus_text("", false)?)?;
+                events.push((POST_PROCESS_HIDE_PREEDIT, val));
+            }
+        }
+    }
+    Ok(events)
 }
 
 #[cfg(test)]
@@ -579,5 +641,73 @@ mod tests {
             plan_flush_signals(&KeyResponse::bypass(), false, Some("한")),
             plan_fail_open_clear(Some("한"))
         );
+    }
+
+    fn extract_ibus_text_str(val: &OwnedValue) -> String {
+        let raw: &Value<'_> = val;
+        assert_eq!(raw.value_signature().to_string(), "(sa{sv}sv)");
+        let Value::Structure(s) = raw else {
+            panic!("expected IBusText Structure");
+        };
+        assert_eq!(s.fields()[0], Value::from("IBusText"));
+        let Value::Str(text) = &s.fields()[2] else {
+            panic!("expected Str field in IBusText");
+        };
+        text.to_string()
+    }
+
+    #[test]
+    fn encode_post_process_events_matches_libibus_wire_protocol() {
+        use zbus::zvariant::Type;
+
+        // PostProcessKeyEvent inner value MUST be `a(yv)`, never `(a(yv))`.
+        assert_eq!(Vec::<(u8, OwnedValue)>::SIGNATURE.to_string(), "a(yv)");
+
+        // Flush sequence on Space ("ㄴㅇ|" + Space): Commit("ㅇ"), clear UpdatePreedit, HidePreedit.
+        let flush_signals = vec![
+            ContextSignal::Commit("ㅇ".into()),
+            ContextSignal::UpdatePreedit {
+                text: String::new(),
+                cursor_pos: 0,
+                visible: false,
+            },
+            ContextSignal::HidePreedit,
+        ];
+
+        // GTK4 / ClientCommitPreedit=true uses `'m'` with "cursor,visible,mode".
+        let with_mode =
+            encode_post_process_events(&flush_signals, true).expect("encode with mode");
+        assert_eq!(with_mode.len(), 4);
+        assert_eq!(with_mode[0].0, b'c');
+        assert_eq!(extract_ibus_text_str(&with_mode[0].1), "ㅇ");
+        assert_eq!(with_mode[1].0, b'm');
+        assert_eq!(extract_ibus_text_str(&with_mode[1].1), "");
+        assert_eq!(with_mode[2].0, b'm');
+        assert_eq!(extract_ibus_text_str(&with_mode[2].1), "0,0,0");
+        assert_eq!(with_mode[3].0, b'h');
+        assert_eq!(extract_ibus_text_str(&with_mode[3].1), "");
+
+        // Visible preedit with mode uses IBUS_PREEDIT_COMMIT (1).
+        let active_preedit = vec![ContextSignal::UpdatePreedit {
+            text: "한글".into(),
+            cursor_pos: 2,
+            visible: true,
+        }];
+        let active_with_mode =
+            encode_post_process_events(&active_preedit, true).expect("encode active with mode");
+        assert_eq!(active_with_mode.len(), 2);
+        assert_eq!(active_with_mode[0].0, b'm');
+        assert_eq!(extract_ibus_text_str(&active_with_mode[0].1), "한글");
+        assert_eq!(active_with_mode[1].0, b'm');
+        assert_eq!(extract_ibus_text_str(&active_with_mode[1].1), "2,1,1");
+
+        // ClientCommitPreedit=false uses `'u'` with "cursor,visible".
+        let without_mode =
+            encode_post_process_events(&active_preedit, false).expect("encode without mode");
+        assert_eq!(without_mode.len(), 2);
+        assert_eq!(without_mode[0].0, b'u');
+        assert_eq!(extract_ibus_text_str(&without_mode[0].1), "한글");
+        assert_eq!(without_mode[1].0, b'u');
+        assert_eq!(extract_ibus_text_str(&without_mode[1].1), "2,1");
     }
 }
