@@ -221,21 +221,41 @@ impl IcSyncMachine {
         let sync_commit = allow_sync_commit && self.sync_enabled;
 
         if let Some(text) = commit_text {
-            // Emit XIM_COMMIT *before* updating or clearing wire preedit (matching
-            // fcitx5 On-The-Spot and frontend-ibus): keeps GTK3/Firefox
-            // `IsComposingOn=true` so Firefox performs an atomic composition commit
-            // instead of falling back to an async normal key event that leaves
-            // `mCompositionStart` stale and causes `SetCursorPosition` failures.
-            self.outbound.push_back(OutboundOp::Commit {
-                text: text.to_string(),
-                synchronous: sync_commit,
-            });
-            if self.preedit.supports_callbacks() {
-                // Non-empty replaces active preedit in-place (no PreeditDone/Start);
-                // empty (or None when wire preedit is active) clears via PreeditDraw("") + PreeditDone.
-                let next_preedit = resp.preedit.as_deref().unwrap_or("");
-                self.outbound
-                    .push_back(OutboundOp::SetPreedit(next_preedit.to_string()));
+            if allow_sync_commit {
+                // During active key processing, emit XIM_COMMIT *before* updating or
+                // clearing wire preedit (matching fcitx5 On-The-Spot and frontend-ibus):
+                // keeps GTK3/Firefox `IsComposingOn=true` so Firefox performs an atomic
+                // composition commit instead of leaving `mCompositionStart` stale.
+                self.outbound.push_back(OutboundOp::Commit {
+                    text: text.to_string(),
+                    synchronous: sync_commit,
+                });
+                if self.preedit.supports_callbacks() {
+                    // Non-empty replaces active preedit in-place (no PreeditDone/Start);
+                    // empty (or None when wire preedit is active) clears via PreeditDraw("") + PreeditDone.
+                    let next_preedit = resp.preedit.as_deref().unwrap_or("");
+                    self.outbound
+                        .push_back(OutboundOp::SetPreedit(next_preedit.to_string()));
+                }
+            } else {
+                // On focus loss (`UnsetIcFocus`, `allow_sync_commit = false`), clear
+                // wire preedit *before* committing (matching kime): sending an async
+                // XIM_COMMIT first causes libX11's `XPutBackEvent` to commit the text
+                // while GTK3 `im-xim` still renders the underlined preedit until refocus.
+                if self.preedit.supports_callbacks() {
+                    self.outbound
+                        .push_back(OutboundOp::SetPreedit(String::new()));
+                }
+                self.outbound.push_back(OutboundOp::Commit {
+                    text: text.to_string(),
+                    synchronous: false,
+                });
+                if self.preedit.supports_callbacks() {
+                    if let Some(preedit) = resp.preedit.as_deref().filter(|s| !s.is_empty()) {
+                        self.outbound
+                            .push_back(OutboundOp::SetPreedit(preedit.to_string()));
+                    }
+                }
             }
         } else if self.preedit.supports_callbacks() {
             if let Some(preedit) = resp.preedit.as_deref() {
@@ -855,5 +875,61 @@ mod tests {
         assert!(!is_synthetic_x11_repeat_release(&rel, Some(&press_other)));
         assert!(!is_synthetic_x11_repeat_release(&rel, None));
         assert!(!is_synthetic_x11_repeat_release(&press_same, Some(&press_same)));
+    }
+
+    #[test]
+    fn unset_focus_flush_clears_preedit_before_async_commit() {
+        let mut sm = IcSyncMachine::new(true, true);
+        let t0 = Instant::now();
+
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("ㅂ".into()),
+            },
+            None,
+            true,
+            false,
+        );
+        let _ = sm.drain_ready_requests(1, 1, t0);
+        assert!(sm.has_active_preedit());
+
+        // FocusOut flush (`allow_sync_commit = false`) must clear preedit BEFORE committing
+        // so GTK3 `im-xim` never shows duplicated `ㅂ ㅂ_` while unfocused.
+        sm.enqueue_response(
+            &KeyResponse {
+                handled: false,
+                commit: Some("ㅂ".into()),
+                preedit: Some(String::new()),
+            },
+            None,
+            false,
+            false,
+        );
+        let reqs = sm.drain_ready_requests(1, 1, t0);
+        assert_eq!(reqs.len(), 3);
+        assert!(matches!(
+            reqs[0],
+            Request::PreeditDraw {
+                chg_length: 1,
+                caret: 0,
+                ..
+            }
+        ));
+        assert!(matches!(reqs[1], Request::PreeditDone { .. }));
+        assert_eq!(
+            reqs[2],
+            Request::Commit {
+                input_method_id: 1,
+                input_context_id: 1,
+                data: CommitData::Chars {
+                    commited: utf8_to_compound_text("ㅂ"),
+                    syncronous: false,
+                },
+            }
+        );
+        assert!(!sm.has_active_preedit());
+        assert!(!sm.is_waiting_sync());
     }
 }
