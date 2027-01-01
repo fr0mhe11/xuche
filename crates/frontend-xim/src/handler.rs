@@ -254,10 +254,9 @@ impl XimHandler {
             // release to the daemon so HangulEngine sees continuous held repeats,
             // while still passing it asynchronously to the X11 client.
             if !pressed && is_synthetic_x11_repeat_release(&xev, session.sync.peek_inbound()) {
-                session.sync.enqueue_response(
+                session.sync.enqueue_key_response(
                     &protocol::KeyResponse::bypass(),
                     Some(key_event_to_xim(&xev)),
-                    false,
                     false,
                 );
                 continue;
@@ -289,7 +288,7 @@ impl XimHandler {
             let bypass_xev = (!resp.handled).then(|| key_event_to_xim(&xev));
             session
                 .sync
-                .enqueue_response(&resp, bypass_xev, true, daemon_disconnected);
+                .enqueue_key_response(&resp, bypass_xev, daemon_disconnected);
         }
     }
 }
@@ -409,9 +408,7 @@ impl<C: Connection> XimCallback<C> for XimHandler {
         // On focus loss, flush without arming a sync barrier so an unfocused widget
         // never waits for a lookup that may only happen when refocused.
         let force_clear = session.sync.has_active_preedit() && resp.preedit.is_none();
-        session
-            .sync
-            .enqueue_response(&resp, None, false, force_clear);
+        session.sync.enqueue_focus_out_flush(&resp, force_clear);
         let reqs = session.sync.drain_ready_requests(
             ic.key.input_method_id,
             ic.key.input_context_id,
