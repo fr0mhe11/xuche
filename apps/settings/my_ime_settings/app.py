@@ -364,8 +364,9 @@ class SettingsWindow(Adw.ApplicationWindow):
 
         self._latin_layout_row = Adw.ActionRow(
             title="English / Latin Layout",
-            subtitle="Follows your OS / desktop keyboard settings (including AltGr & dead keys)",
+            subtitle="Follows your OS / desktop keyboard settings (including AltGr and dead keys)",
         )
+        self._latin_layout_row.set_use_markup(False)
         self._latin_layout_row.set_title_lines(0)
         self._latin_layout_row.set_subtitle_lines(0)
         self._latin_layout_label = Gtk.Label(label=detect_os_latin_layout())
