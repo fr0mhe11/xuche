@@ -1,9 +1,11 @@
-//! Lightweight logger controlled by `MY_IME_LOG` (default `/tmp/my-ime-xim.log` or `stderr`).
+//! Lightweight logger controlled by `MY_IME_LOG` (default `/tmp/my-ime-xim.log` or `stderr`)
+//! and `MY_IME_DEBUG` (`1`/`true`/`yes`/`debug` enables XIM wire/lifecycle trace logging).
 
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 const DEFAULT_LOG_PATH: &str = "/tmp/my-ime-xim.log";
 
@@ -13,6 +15,27 @@ enum LogSink {
 }
 
 static SINK: OnceLock<Mutex<LogSink>> = OnceLock::new();
+static DEBUG_ENABLED: OnceLock<bool> = OnceLock::new();
+static START_TIME: OnceLock<Instant> = OnceLock::new();
+
+fn parse_debug_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "debug"
+    )
+}
+
+pub fn is_debug_enabled() -> bool {
+    *DEBUG_ENABLED.get_or_init(|| {
+        env::var("MY_IME_DEBUG")
+            .ok()
+            .is_some_and(|val| parse_debug_flag(&val))
+    })
+}
+
+fn elapsed_ms() -> u128 {
+    START_TIME.get_or_init(Instant::now).elapsed().as_millis()
+}
 
 fn sink() -> &'static Mutex<LogSink> {
     SINK.get_or_init(|| {
@@ -34,17 +57,34 @@ fn sink() -> &'static Mutex<LogSink> {
 }
 
 pub fn write_log(level: &str, args: std::fmt::Arguments<'_>) {
+    let show_ms = level == "DEBUG" || is_debug_enabled();
     if let Ok(mut guard) = sink().lock() {
         match *guard {
             LogSink::File(ref mut file) => {
-                let _ = writeln!(file, "[{level}] {args}");
+                if show_ms {
+                    let _ = writeln!(file, "[+{}ms][{level}] {args}", elapsed_ms());
+                } else {
+                    let _ = writeln!(file, "[{level}] {args}");
+                }
                 let _ = file.flush();
             }
             LogSink::Stderr => {
-                let _ = writeln!(io::stderr(), "[{level}] {args}");
+                if show_ms {
+                    let _ = writeln!(io::stderr(), "[+{}ms][{level}] {args}", elapsed_ms());
+                } else {
+                    let _ = writeln!(io::stderr(), "[{level}] {args}");
+                }
             }
         }
     }
+}
+
+macro_rules! log_debug {
+    ($($arg:tt)*) => {
+        if $crate::log::is_debug_enabled() {
+            $crate::log::write_log("DEBUG", format_args!($($arg)*));
+        }
+    };
 }
 
 macro_rules! log_info {
@@ -65,4 +105,20 @@ macro_rules! log_error {
     };
 }
 
-pub(crate) use {log_error, log_info, log_warn};
+pub(crate) use {log_debug, log_error, log_info, log_warn};
+
+#[cfg(test)]
+mod tests {
+    use super::parse_debug_flag;
+
+    #[test]
+    fn parse_debug_flag_accepts_truthy_values_only() {
+        assert!(parse_debug_flag("1"));
+        assert!(parse_debug_flag("true"));
+        assert!(parse_debug_flag("YES"));
+        assert!(parse_debug_flag(" debug "));
+        assert!(!parse_debug_flag(""));
+        assert!(!parse_debug_flag("0"));
+        assert!(!parse_debug_flag("false"));
+    }
+}

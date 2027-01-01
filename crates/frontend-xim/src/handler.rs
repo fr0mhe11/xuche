@@ -9,10 +9,10 @@ use client_sdk::InputClient;
 use protocol::ProtocolKind;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{KeyPressEvent, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
-use xim::{ErrorCode, InputStyle};
+use xim::{CommitData, ErrorCode, InputStyle, Request};
 
 use crate::keymap::{normalize_x11_keycode, X11Keymap};
-use crate::log::{log_info, log_warn};
+use crate::log::{log_debug, log_info, log_warn};
 use crate::session::{is_synthetic_x11_repeat_release, key_event_to_xim, IcKey, IcSyncMachine};
 use crate::transport::{IcInfo, TransportError, XimCallback, XimTransport};
 
@@ -33,6 +33,47 @@ const SUPPORTED_INPUT_STYLES: &[InputStyle] = &[
     InputStyle::PREEDIT_NOTHING.union(InputStyle::STATUS_NOTHING),
     InputStyle::PREEDIT_NOTHING.union(InputStyle::STATUS_NONE),
 ];
+
+fn describe_wire_req(req: &Request) -> String {
+    match req {
+        Request::PreeditStart { .. } => "PreeditStart".to_string(),
+        Request::PreeditDone { .. } => "PreeditDone".to_string(),
+        Request::PreeditDraw {
+            chg_first,
+            chg_length,
+            caret,
+            preedit_string,
+            status,
+            ..
+        } => format!(
+            "PreeditDraw(first={chg_first}, len={chg_length}, caret={caret}, bytes={}, status={status:?})",
+            preedit_string.len()
+        ),
+        Request::Commit { data, .. } => match data {
+            CommitData::Chars {
+                commited,
+                syncronous,
+            } => format!("Commit(bytes={}, sync={syncronous})", commited.len()),
+            CommitData::Keysym { syncronous, .. } => {
+                format!("Commit(keysym, sync={syncronous})")
+            }
+            CommitData::Both {
+                commited,
+                syncronous,
+                ..
+            } => format!(
+                "Commit(both, bytes={}, sync={syncronous})",
+                commited.len()
+            ),
+        },
+        Request::ForwardEvent { flag, xev, .. } => format!(
+            "ForwardEvent(type={}, detail={}, flag={flag:?})",
+            xev.response_type & 0x7f,
+            xev.detail
+        ),
+        other => format!("{other:?}"),
+    }
+}
 
 struct IcSession {
     client_win: u32,
@@ -183,6 +224,12 @@ impl XimHandler {
                     .sync
                     .drain_ready_requests(key.input_method_id, key.input_context_id, now);
             for req in reqs {
+                log_debug!(
+                    "im={} ic={} -> {}",
+                    key.input_method_id,
+                    key.input_context_id,
+                    describe_wire_req(&req)
+                );
                 transport.send_req(client_win, &req)?;
             }
 
@@ -224,6 +271,18 @@ impl XimHandler {
             let resp = session
                 .client
                 .key_event(keycode, keysym, modifiers, pressed);
+            log_debug!(
+                "ForwardEvent im={} ic={} pressed={} keycode={} keysym=0x{:x} mods={:?} -> handled={} commit={:?} preedit={:?}",
+                key.input_method_id,
+                key.input_context_id,
+                pressed,
+                keycode,
+                keysym,
+                modifiers,
+                resp.handled,
+                resp.commit,
+                resp.preedit
+            );
             // If daemon disconnected mid-composition (Fail-Open), clear any stale
             // underlined preedit on the client before forwarding the bypassed key.
             let daemon_disconnected = !session.client.is_connected();
@@ -309,6 +368,14 @@ impl<C: Connection> XimCallback<C> for XimHandler {
         let clear_reqs = session
             .sync
             .reset_wire_preedit(ic.key.input_method_id, ic.key.input_context_id);
+        log_debug!(
+            "ResetIC im={} ic={} -> commit={:?} preedit={:?} clear_reqs={:?}",
+            ic.key.input_method_id,
+            ic.key.input_context_id,
+            resp.commit,
+            resp.preedit,
+            clear_reqs.iter().map(describe_wire_req).collect::<Vec<_>>()
+        );
         for req in clear_reqs {
             transport.send_req(client_win, &req)?;
         }
@@ -319,6 +386,12 @@ impl<C: Connection> XimCallback<C> for XimHandler {
     fn on_set_focus(&mut self, ic: &IcInfo) {
         if let Some(session) = self.sessions.get_mut(&ic.key) {
             let _ = session.client.focus_in();
+            log_debug!(
+                "SetIcFocus im={} ic={} active_preedit={}",
+                ic.key.input_method_id,
+                ic.key.input_context_id,
+                session.sync.has_active_preedit()
+            );
         }
     }
 
@@ -343,6 +416,15 @@ impl<C: Connection> XimCallback<C> for XimHandler {
             ic.key.input_method_id,
             ic.key.input_context_id,
             Instant::now(),
+        );
+        log_debug!(
+            "UnsetIcFocus im={} ic={} -> commit={:?} preedit={:?} force_clear={} reqs={:?}",
+            ic.key.input_method_id,
+            ic.key.input_context_id,
+            resp.commit,
+            resp.preedit,
+            force_clear,
+            reqs.iter().map(describe_wire_req).collect::<Vec<_>>()
         );
         for req in reqs {
             transport.send_req(client_win, &req)?;
@@ -388,6 +470,11 @@ impl<C: Connection> XimCallback<C> for XimHandler {
         transport: &mut XimTransport<C>,
         key: IcKey,
     ) -> Result<(), TransportError> {
+        log_debug!(
+            "SyncReply im={} ic={}",
+            key.input_method_id,
+            key.input_context_id
+        );
         if let Some(session) = self.sessions.get_mut(&key) {
             session.sync.on_sync_reply();
             self.drive_session(transport, key, Instant::now())?;
