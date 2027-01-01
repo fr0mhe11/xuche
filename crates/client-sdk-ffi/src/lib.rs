@@ -39,6 +39,8 @@ pub const MY_IME_MOD_CTRL: u32 = 1 << 1;
 pub const MY_IME_MOD_ALT: u32 = 1 << 2;
 pub const MY_IME_MOD_SUPER: u32 = 1 << 3;
 pub const MY_IME_MOD_CAPS_LOCK: u32 = 1 << 4;
+pub const MY_IME_MOD_ALT_GR: u32 = 1 << 5;
+pub const MY_IME_MOD_LEVEL5: u32 = 1 << 6;
 
 /// Opaque client handle owning a synchronous `client_sdk::InputClient`.
 pub struct MyImeClient {
@@ -342,12 +344,16 @@ mod tests {
         assert_eq!(MY_IME_MOD_ALT, Modifiers::ALT.bits());
         assert_eq!(MY_IME_MOD_SUPER, Modifiers::SUPER.bits());
         assert_eq!(MY_IME_MOD_CAPS_LOCK, Modifiers::CAPS_LOCK.bits());
+        assert_eq!(MY_IME_MOD_ALT_GR, Modifiers::ALT_GR.bits());
+        assert_eq!(MY_IME_MOD_LEVEL5, Modifiers::LEVEL5.bits());
         assert_eq!(
             MY_IME_MOD_SHIFT
                 | MY_IME_MOD_CTRL
                 | MY_IME_MOD_ALT
                 | MY_IME_MOD_SUPER
-                | MY_IME_MOD_CAPS_LOCK,
+                | MY_IME_MOD_CAPS_LOCK
+                | MY_IME_MOD_ALT_GR
+                | MY_IME_MOD_LEVEL5,
             Modifiers::all().bits()
         );
     }

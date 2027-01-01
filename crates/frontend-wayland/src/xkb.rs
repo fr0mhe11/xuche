@@ -145,6 +145,17 @@ impl XkbHandler {
         if state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE) {
             mods |= Modifiers::CAPS_LOCK;
         }
+        // AltGr (ISO_Level3_Shift) maps to virtual `LevelThree` / real `Mod5`.
+        if state.mod_name_is_active("LevelThree", xkb::STATE_MODS_EFFECTIVE)
+            || state.mod_name_is_active("Mod5", xkb::STATE_MODS_EFFECTIVE)
+        {
+            mods |= Modifiers::ALT_GR;
+        }
+        // Query ONLY virtual `LevelFive` (never raw `Mod3`), because some XKB
+        // keymaps bind `ScrollLock` to `Mod3`, which would permanently bypass Hangul.
+        if state.mod_name_is_active("LevelFive", xkb::STATE_MODS_EFFECTIVE) {
+            mods |= Modifiers::LEVEL5;
+        }
         mods
     }
 
@@ -536,6 +547,191 @@ xkb_keymap {
                 let (ty, ry) = send_translated(&xkb, &mut client, KEY_Y);
                 assert_eq!(ty.keysym, b'z' as u32);
                 assert_eq!(ry.preedit.as_deref(), Some("쿄"));
+            })
+            .await;
+        }
+    }
+
+    #[test]
+    fn mod3_scroll_lock_does_not_trigger_level5_while_level5_and_altgr_map_cleanly() {
+        const SCROLL_MOD3_KEYMAP: &str = r#"
+xkb_keymap {
+    xkb_keycodes "scroll_mod3" {
+        minimum = 8;
+        maximum = 255;
+        <SCLK> = 78;
+        <RALT> = 108;
+    };
+    xkb_types "scroll_mod3" {
+        virtual_modifiers LevelThree, LevelFive;
+        type "ONE_LEVEL" {
+            modifiers = none;
+            level_name[Level1] = "Any";
+        };
+    };
+    xkb_compatibility "scroll_mod3" {
+        virtual_modifiers LevelThree, LevelFive;
+    };
+    xkb_symbols "scroll_mod3" {
+        key <SCLK> { [ Scroll_Lock ] };
+        key <RALT> { [ ISO_Level3_Shift ] };
+        modifier_map Mod3 { <SCLK> };
+        modifier_map Mod5 { <RALT> };
+    };
+};
+"#;
+        let mut handler =
+            XkbHandler::from_keymap_str(SCROLL_MOD3_KEYMAP).expect("compile scroll_mod3 keymap");
+        let mod3 = handler.mod_bit("Mod3").expect("Mod3 bit");
+        let mod5 = handler.mod_bit("Mod5").expect("Mod5 bit");
+
+        // ScrollLock bound to Mod3 without LevelFive must NOT set LEVEL5.
+        handler.update_mask(0, 0, mod3, 0);
+        assert_eq!(handler.modifiers(), Modifiers::empty());
+
+        // Mod5 sets ALT_GR cleanly.
+        handler.update_mask(mod5, 0, 0, 0);
+        assert_eq!(handler.modifiers(), Modifiers::ALT_GR);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_xkb_uk_extd_us_intl_colemak_and_dvp_altgr_e2e() {
+        use protocol::keycode::*;
+
+        // 1. UK (`gb`) & UK Extended (`gb(extd)`): AltGr+4 (€) and AltGr letter chord
+        //    (`gb`: AltGr+a -> æ; `gb(extd)`: AltGr+e -> é) across Dubeolsik & Sebeolsik 390
+        //    (where physical KEY_4 normally maps to ㅛ).
+        for (variant, letter_key, expected_sym) in [("", KEY_A, 0x00e6u32), ("extd", KEY_E, 0x00e9u32)] {
+            let Some(mut xkb) = XkbHandler::from_rmlvo("gb", variant) else {
+                continue;
+            };
+            let altgr = xkb
+                .mod_bit("Mod5")
+                .or_else(|| xkb.mod_bit("LevelThree"))
+                .expect("AltGr modifier bit");
+
+            // Dubeolsik: composing "한", AltGr+letter flushes "한" and bypasses instead of Hangul jamo.
+            let cfg_dub = config::Config {
+                layout: config::HangulLayout::Dubeolsik,
+                initial_mode: protocol::InputMode::Hangul,
+                ..config::Config::default()
+            };
+            with_test_daemon(&format!("gb-{variant}-dub"), cfg_dub, |mut client| async move {
+                assert_eq!(send_translated(&xkb, &mut client, KEY_G).1.preedit.as_deref(), Some("ㅎ"));
+                assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("하"));
+                assert_eq!(send_translated(&xkb, &mut client, KEY_S).1.preedit.as_deref(), Some("한"));
+
+                xkb.update_mask(altgr, 0, 0, 0);
+                let (tl, rl) = send_translated(&xkb, &mut client, letter_key);
+                assert!(tl.modifiers.contains(Modifiers::ALT_GR));
+                assert_eq!(tl.keysym, expected_sym);
+                assert_eq!(rl, protocol::KeyResponse::flush_and_bypass("한".into()));
+
+                let (t4, r4) = send_translated(&xkb, &mut client, KEY_4);
+                assert_eq!(t4.keysym, 0x20ac); // €
+                assert_eq!(r4, protocol::KeyResponse::bypass());
+            })
+            .await;
+
+            // Sebeolsik 390: physical KEY_4 is ㅛ, but AltGr+4 (€) must flush & bypass cleanly.
+            let Some(mut xkb_390) = XkbHandler::from_rmlvo("gb", variant) else {
+                continue;
+            };
+            let cfg_390 = config::Config {
+                layout: config::HangulLayout::Sebeolsik390,
+                initial_mode: protocol::InputMode::Hangul,
+                ..config::Config::default()
+            };
+            with_test_daemon(&format!("gb-{variant}-390"), cfg_390, |mut client| async move {
+                assert_eq!(send_translated(&xkb_390, &mut client, KEY_K).1.preedit.as_deref(), Some("ㄱ"));
+                assert_eq!(send_translated(&xkb_390, &mut client, KEY_F).1.preedit.as_deref(), Some("가"));
+
+                xkb_390.update_mask(altgr, 0, 0, 0);
+                let (t4, r4) = send_translated(&xkb_390, &mut client, KEY_4);
+                assert!(t4.modifiers.contains(Modifiers::ALT_GR));
+                assert_eq!(t4.keysym, 0x20ac); // €
+                assert_eq!(r4, protocol::KeyResponse::flush_and_bypass("가".into()));
+            })
+            .await;
+        }
+
+        // 2. US International (`us(intl)`): AltGr+e (é) & AltGr+5 (€) flush & bypass in Hangul mode.
+        if let Some(mut xkb) = XkbHandler::from_rmlvo("us", "intl") {
+            let altgr = xkb
+                .mod_bit("Mod5")
+                .or_else(|| xkb.mod_bit("LevelThree"))
+                .expect("AltGr modifier bit");
+            let cfg = config::Config {
+                layout: config::HangulLayout::Dubeolsik,
+                initial_mode: protocol::InputMode::Hangul,
+                ..config::Config::default()
+            };
+            with_test_daemon("us-intl-altgr", cfg, |mut client| async move {
+                assert_eq!(send_translated(&xkb, &mut client, KEY_R).1.preedit.as_deref(), Some("ㄱ"));
+                assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("가"));
+
+                xkb.update_mask(altgr, 0, 0, 0);
+                let (te, re) = send_translated(&xkb, &mut client, KEY_E);
+                assert!(te.modifiers.contains(Modifiers::ALT_GR));
+                assert_eq!(te.keysym, 0x00e9); // é
+                assert_eq!(re, protocol::KeyResponse::flush_and_bypass("가".into()));
+
+                let (t5, r5) = send_translated(&xkb, &mut client, KEY_5);
+                assert_eq!(t5.keysym, 0x20ac); // €
+                assert_eq!(r5, protocol::KeyResponse::bypass());
+            })
+            .await;
+        }
+
+        // 3. US Colemak (`us(colemak)`): physical Hangul composition, CapsLock -> BackSpace
+        //    jamo decomposition, and AltGr bypass.
+        if let Some(mut xkb) = XkbHandler::from_rmlvo("us", "colemak") {
+            let altgr = xkb
+                .mod_bit("Mod5")
+                .or_else(|| xkb.mod_bit("LevelThree"))
+                .expect("AltGr modifier bit");
+            let cfg = config::Config {
+                layout: config::HangulLayout::Dubeolsik,
+                initial_mode: protocol::InputMode::Hangul,
+                ..config::Config::default()
+            };
+            with_test_daemon("us-colemak", cfg, |mut client| async move {
+                // Physical KEY_R ('p'), KEY_K ('n'), KEY_S ('r') -> "간"
+                assert_eq!(send_translated(&xkb, &mut client, KEY_R).1.preedit.as_deref(), Some("ㄱ"));
+                assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("가"));
+                assert_eq!(send_translated(&xkb, &mut client, KEY_S).1.preedit.as_deref(), Some("간"));
+
+                // Colemak maps physical CapsLock (evdev 58) to BackSpace (0xff08): 간 -> 가
+                const KEY_CAPSLOCK: u32 = 58;
+                let (tbs, rbs) = send_translated(&xkb, &mut client, KEY_CAPSLOCK);
+                assert_eq!(tbs.keysym, keysym::BACKSPACE);
+                assert_eq!(rbs.preedit.as_deref(), Some("가"));
+
+                // AltGr+a (á) flushes "가" and bypasses cleanly.
+                xkb.update_mask(altgr, 0, 0, 0);
+                let (ta, ra) = send_translated(&xkb, &mut client, KEY_A);
+                assert!(ta.modifiers.contains(Modifiers::ALT_GR));
+                assert_eq!(ta.keysym, 0x00e1); // á
+                assert_eq!(ra, protocol::KeyResponse::flush_and_bypass("가".into()));
+            })
+            .await;
+        }
+
+        // 4. US Programmer Dvorak (`us(dvp)`): unshifted number row is symbols in Latin & Dubeolsik,
+        //    and physical Sebeolsik 390 still composes Hangul regardless of DVP symbol swaps.
+        if let Some(xkb) = XkbHandler::from_rmlvo("us", "dvp") {
+            let cfg_dub = config::Config {
+                layout: config::HangulLayout::Dubeolsik,
+                initial_mode: protocol::InputMode::Hangul,
+                ..config::Config::default()
+            };
+            with_test_daemon("us-dvp-dub", cfg_dub, |mut client| async move {
+                assert_eq!(send_translated(&xkb, &mut client, KEY_R).1.preedit.as_deref(), Some("ㄱ"));
+                assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("가"));
+                // Physical KEY_1 on DVP emits '&', which Dubeolsik does not consume -> flush & bypass.
+                let (t1, r1) = send_translated(&xkb, &mut client, KEY_1);
+                assert_eq!(t1.keysym, b'&' as u32);
+                assert_eq!(r1, protocol::KeyResponse::flush_and_bypass("가".into()));
             })
             .await;
         }

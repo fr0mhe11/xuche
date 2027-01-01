@@ -19,6 +19,7 @@ pub const X11_MOD5_MASK: u16 = 1 << 7;
 const XK_MODE_SWITCH: u32 = 0xff7e;
 const XK_NUM_LOCK: u32 = 0xff7f;
 const XK_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
+const XK_ISO_LEVEL5_SHIFT: u32 = 0xfe11;
 const XK_ALT_L: u32 = 0xffe9;
 const XK_ALT_R: u32 = 0xffea;
 const XK_SUPER_L: u32 = 0xffeb;
@@ -40,6 +41,9 @@ pub struct ModifierMap {
     pub super_mask: u16,
     pub num_lock_mask: u16,
     pub mode_switch_mask: u16,
+    /// Dynamically resolved from `XK_ISO_LEVEL5_SHIFT`; defaults to `0` so
+    /// `Mod3` bound to `Scroll_Lock` never causes permanent Hangul bypass.
+    pub level5_mask: u16,
 }
 
 impl Default for ModifierMap {
@@ -49,13 +53,14 @@ impl Default for ModifierMap {
             super_mask: X11_MOD4_MASK,
             num_lock_mask: X11_MOD2_MASK,
             mode_switch_mask: X11_MOD5_MASK,
+            level5_mask: 0,
         }
     }
 }
 
 impl ModifierMap {
-    /// Derives `Alt`, `Super`, `NumLock`, and `Mode_switch`/`AltGr` masks from an
-    /// X11 `GetModifierMapping` reply (8 rows: Shift, Lock, Control, Mod1..Mod5).
+    /// Derives `Alt`, `Super`, `NumLock`, `Mode_switch`/`AltGr`, and `Level5` masks
+    /// from an X11 `GetModifierMapping` reply (8 rows: Shift, Lock, Control, Mod1..Mod5).
     pub fn from_raw(
         keycodes_per_modifier: u8,
         keycodes: &[u8],
@@ -70,6 +75,7 @@ impl ModifierMap {
         let mut super_mask = 0u16;
         let mut num_lock_mask = 0u16;
         let mut mode_switch_mask = 0u16;
+        let mut level5_mask = 0u16;
 
         // Rows 3..=7 correspond to Mod1 (1<<3) .. Mod5 (1<<7).
         for mod_idx in 3..8usize {
@@ -88,6 +94,7 @@ impl ModifierMap {
                         XK_SUPER_L | XK_SUPER_R => super_mask |= bit,
                         XK_NUM_LOCK => num_lock_mask |= bit,
                         XK_MODE_SWITCH | XK_ISO_LEVEL3_SHIFT => mode_switch_mask |= bit,
+                        XK_ISO_LEVEL5_SHIFT => level5_mask |= bit,
                         _ => {}
                     }
                 }
@@ -112,6 +119,7 @@ impl ModifierMap {
             } else {
                 defaults.mode_switch_mask
             },
+            level5_mask,
         }
     }
 }
@@ -135,10 +143,16 @@ pub const fn parse_x11_modifiers_with_map(state: u16, map: &ModifierMap) -> Modi
     if state & map.super_mask != 0 {
         mods = mods.union(Modifiers::SUPER);
     }
+    if state & map.mode_switch_mask != 0 {
+        mods = mods.union(Modifiers::ALT_GR);
+    }
+    if state & map.level5_mask != 0 {
+        mods = mods.union(Modifiers::LEVEL5);
+    }
     mods
 }
 
-/// Converts an X11 `KeyPressEvent::state` bitmask using standard Mod1/Mod4 defaults.
+/// Converts an X11 `KeyPressEvent::state` bitmask using standard Mod1/Mod4/Mod5 defaults.
 #[cfg(test)]
 pub const fn parse_x11_modifiers(state: u16) -> Modifiers {
     parse_x11_modifiers_with_map(
@@ -148,6 +162,7 @@ pub const fn parse_x11_modifiers(state: u16) -> Modifiers {
             super_mask: X11_MOD4_MASK,
             num_lock_mask: X11_MOD2_MASK,
             mode_switch_mask: X11_MOD5_MASK,
+            level5_mask: 0,
         },
     )
 }
@@ -428,15 +443,24 @@ mod tests {
         assert_eq!(parse_x11_modifiers(X11_CONTROL_MASK), Modifiers::CTRL);
         assert_eq!(parse_x11_modifiers(X11_MOD1_MASK), Modifiers::ALT);
         assert_eq!(parse_x11_modifiers(X11_MOD4_MASK), Modifiers::SUPER);
+        assert_eq!(parse_x11_modifiers(X11_MOD5_MASK), Modifiers::ALT_GR);
+        // Unbound Mod3 (1 << 5, e.g. ScrollLock) must not map to LEVEL5 by default.
+        assert_eq!(parse_x11_modifiers(1 << 5), Modifiers::empty());
         assert_eq!(
             parse_x11_modifiers(
-                X11_SHIFT_MASK | X11_LOCK_MASK | X11_CONTROL_MASK | X11_MOD1_MASK | X11_MOD4_MASK
+                X11_SHIFT_MASK
+                    | X11_LOCK_MASK
+                    | X11_CONTROL_MASK
+                    | X11_MOD1_MASK
+                    | X11_MOD4_MASK
+                    | X11_MOD5_MASK
             ),
             Modifiers::SHIFT
                 | Modifiers::CAPS_LOCK
                 | Modifiers::CTRL
                 | Modifiers::ALT
                 | Modifiers::SUPER
+                | Modifiers::ALT_GR
         );
 
         assert_eq!(normalize_x11_keycode(27), 19);
@@ -505,25 +529,32 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_modifier_mapping_supports_swapped_alt_and_super() {
-        // kc 64 = Super_L (on Mod1), kc 133 = Alt_L (on Mod4), kc 77 = Num_Lock (on Mod3)
+    fn dynamic_modifier_mapping_supports_swapped_alt_super_and_level5() {
+        // kc 64 = Super_L (on Mod1), kc 133 = Alt_L (on Mod4), kc 77 = Num_Lock (on Mod2),
+        // kc 92 = ISO_Level5_Shift (on Mod3), kc 108 = ISO_Level3_Shift (on Mod5)
         let mut syms = vec![0u32; 140];
         syms[64 - 8] = XK_SUPER_L;
-        syms[133 - 8] = XK_ALT_L;
         syms[77 - 8] = XK_NUM_LOCK;
+        syms[92 - 8] = XK_ISO_LEVEL5_SHIFT;
+        syms[108 - 8] = XK_ISO_LEVEL3_SHIFT;
+        syms[133 - 8] = XK_ALT_L;
         let base_map = X11Keymap::from_raw(8, 1, syms);
 
         // 8 modifier rows, 1 keycode per modifier:
-        // [Shift, Lock, Ctrl, Mod1=64(Super), Mod2=0, Mod3=77(NumLock), Mod4=133(Alt), Mod5=0]
-        let mod_kcs = [0, 0, 0, 64, 0, 77, 133, 0];
+        // [Shift, Lock, Ctrl, Mod1=64(Super), Mod2=77(NumLock), Mod3=92(Level5), Mod4=133(Alt), Mod5=108(AltGr)]
+        let mod_kcs = [0, 0, 0, 64, 77, 92, 133, 108];
         let mod_map = ModifierMap::from_raw(1, &mod_kcs, &base_map);
         assert_eq!(mod_map.super_mask, X11_MOD1_MASK);
+        assert_eq!(mod_map.num_lock_mask, X11_MOD2_MASK);
+        assert_eq!(mod_map.level5_mask, 1 << 5);
         assert_eq!(mod_map.alt_mask, X11_MOD4_MASK);
-        assert_eq!(mod_map.num_lock_mask, 1 << 5);
+        assert_eq!(mod_map.mode_switch_mask, X11_MOD5_MASK);
 
         let map = base_map.with_modifier_map(mod_map);
         assert_eq!(map.parse_modifiers(X11_MOD1_MASK), Modifiers::SUPER);
         assert_eq!(map.parse_modifiers(X11_MOD4_MASK), Modifiers::ALT);
+        assert_eq!(map.parse_modifiers(1 << 5), Modifiers::LEVEL5);
+        assert_eq!(map.parse_modifiers(X11_MOD5_MASK), Modifiers::ALT_GR);
     }
 
     #[test]

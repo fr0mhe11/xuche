@@ -12,6 +12,9 @@ from gi.repository import Adw, Gdk, Gtk  # noqa: E402
 
 from .config_io import (  # noqa: E402
     KEYSYM_ESCAPE,
+    KEYSYM_ISO_LEVEL3_SHIFT,
+    KEYSYM_ISO_LEVEL5_SHIFT,
+    KEYSYM_MODE_SWITCH,
     PRESET_TOGGLE_KEYS,
     gdk_event_to_binding,
     human_label_for_binding,
@@ -32,6 +35,8 @@ class KeyCaptureDialog(Adw.Dialog):
         self._on_captured = on_captured
         self._pending_modifier: Optional[int] = None
         self._captured_binding: Optional[str] = None
+        self._altgr_held = False
+        self._level5_held = False
 
         self.set_title("Add Toggle Key")
         self.set_content_width(480)
@@ -151,7 +156,7 @@ class KeyCaptureDialog(Adw.Dialog):
 
     def _on_key_pressed(
         self,
-        _controller: Gtk.EventControllerKey,
+        controller: Gtk.EventControllerKey,
         keyval: int,
         _keycode: int,
         state: Gdk.ModifierType,
@@ -160,8 +165,23 @@ class KeyCaptureDialog(Adw.Dialog):
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
         alt = bool(state & Gdk.ModifierType.ALT_MASK)
         super_mod = bool(state & Gdk.ModifierType.SUPER_MASK)
+        altgr = self._altgr_held or bool(int(state) & (1 << 7))
+        level5 = self._level5_held
 
-        if keyval == KEYSYM_ESCAPE and not (shift or ctrl or alt or super_mod):
+        event = controller.get_current_event()
+        if event is not None and isinstance(event, Gdk.KeyEvent):
+            level = event.get_level()
+            if level in (2, 3):
+                altgr = True
+            elif level >= 4:
+                level5 = True
+
+        if keyval in (KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_MODE_SWITCH):
+            self._altgr_held = True
+        elif keyval == KEYSYM_ISO_LEVEL5_SHIFT:
+            self._level5_held = True
+
+        if keyval == KEYSYM_ESCAPE and not (shift or ctrl or alt or super_mod or altgr or level5):
             self.close()
             return True
 
@@ -185,6 +205,8 @@ class KeyCaptureDialog(Adw.Dialog):
             ctrl=ctrl,
             alt=alt,
             super_mod=super_mod,
+            altgr=altgr,
+            level5=level5,
         )
         if binding is None:
             return True
@@ -199,6 +221,11 @@ class KeyCaptureDialog(Adw.Dialog):
         _keycode: int,
         _state: Gdk.ModifierType,
     ) -> None:
+        if keyval in (KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_MODE_SWITCH):
+            self._altgr_held = False
+        elif keyval == KEYSYM_ISO_LEVEL5_SHIFT:
+            self._level5_held = False
+
         if self._pending_modifier is not None and keyval == self._pending_modifier:
             self._pending_modifier = None
             binding = gdk_event_to_binding(

@@ -17,7 +17,13 @@ KEYSYM_RETURN = 0xFF0D
 KEYSYM_ESCAPE = 0xFF1B
 KEYSYM_HANGUL = 0xFF31
 KEYSYM_HANGUL_HANJA = 0xFF34
+KEYSYM_MODE_SWITCH = 0xFF7E
 KEYSYM_ISO_LEVEL3_SHIFT = 0xFE03
+KEYSYM_ISO_LEVEL3_LATCH = 0xFE04
+KEYSYM_ISO_LEVEL3_LOCK = 0xFE05
+KEYSYM_ISO_LEVEL5_SHIFT = 0xFE11
+KEYSYM_ISO_LEVEL5_LATCH = 0xFE12
+KEYSYM_ISO_LEVEL5_LOCK = 0xFE13
 KEYSYM_SHIFT_L = 0xFFE1
 KEYSYM_SHIFT_R = 0xFFE2
 KEYSYM_CONTROL_L = 0xFFE3
@@ -37,6 +43,8 @@ MOD_SHIFT = 1 << 0
 MOD_CTRL = 1 << 1
 MOD_ALT = 1 << 2
 MOD_SUPER = 1 << 3
+MOD_ALT_GR = 1 << 5
+MOD_LEVEL5 = 1 << 6
 
 NAMED_KEYSYMS_PARSE: dict[str, int] = {
     "hangul": KEYSYM_HANGUL,
@@ -45,6 +53,9 @@ NAMED_KEYSYMS_PARSE: dict[str, int] = {
     "alt_l": KEYSYM_ALT_L,
     "iso_level3_shift": KEYSYM_ISO_LEVEL3_SHIFT,
     "altgr": KEYSYM_ISO_LEVEL3_SHIFT,
+    "iso_level5_shift": KEYSYM_ISO_LEVEL5_SHIFT,
+    "level5": KEYSYM_ISO_LEVEL5_SHIFT,
+    "mode_switch": KEYSYM_MODE_SWITCH,
     "shift_l": KEYSYM_SHIFT_L,
     "shift_r": KEYSYM_SHIFT_R,
     "control_l": KEYSYM_CONTROL_L,
@@ -68,6 +79,8 @@ NAMED_KEYSYMS_FORMAT: dict[int, str] = {
     KEYSYM_ALT_R: "Alt_R",
     KEYSYM_ALT_L: "Alt_L",
     KEYSYM_ISO_LEVEL3_SHIFT: "ISO_Level3_Shift",
+    KEYSYM_ISO_LEVEL5_SHIFT: "ISO_Level5_Shift",
+    KEYSYM_MODE_SWITCH: "Mode_switch",
     KEYSYM_SHIFT_L: "Shift_L",
     KEYSYM_SHIFT_R: "Shift_R",
     KEYSYM_CONTROL_L: "Control_L",
@@ -87,6 +100,8 @@ HUMAN_KEY_NAMES: dict[str, str] = {
     "Alt_R": "Right Alt (한/영)",
     "Alt_L": "Left Alt",
     "ISO_Level3_Shift": "AltGr (Level 3 Shift)",
+    "ISO_Level5_Shift": "Level 5 Shift",
+    "Mode_switch": "Mode Switch (AltGr)",
     "Shift_L": "Left Shift",
     "Shift_R": "Right Shift",
     "Control_L": "Left Ctrl",
@@ -147,7 +162,12 @@ class ConfigError(ValueError):
 
 
 def is_modifier_keysym(sym: int) -> bool:
-    return (KEYSYM_SHIFT_L <= sym <= KEYSYM_HYPER_R) or sym == KEYSYM_ISO_LEVEL3_SHIFT
+    return (
+        (KEYSYM_SHIFT_L <= sym <= KEYSYM_HYPER_R)
+        or (KEYSYM_ISO_LEVEL3_SHIFT <= sym <= KEYSYM_ISO_LEVEL3_LOCK)
+        or (KEYSYM_ISO_LEVEL5_SHIFT <= sym <= KEYSYM_ISO_LEVEL5_LOCK)
+        or sym == KEYSYM_MODE_SWITCH
+    )
 
 
 def self_modifier_for_keysym(sym: int) -> int:
@@ -155,8 +175,21 @@ def self_modifier_for_keysym(sym: int) -> int:
         return MOD_SHIFT
     if sym in (KEYSYM_CONTROL_L, KEYSYM_CONTROL_R):
         return MOD_CTRL
-    if sym in (KEYSYM_ALT_L, KEYSYM_ALT_R, KEYSYM_ISO_LEVEL3_SHIFT):
+    if sym in (KEYSYM_ALT_L, KEYSYM_ALT_R):
         return MOD_ALT
+    if sym in (
+        KEYSYM_ISO_LEVEL3_SHIFT,
+        KEYSYM_ISO_LEVEL3_LATCH,
+        KEYSYM_ISO_LEVEL3_LOCK,
+        KEYSYM_MODE_SWITCH,
+    ):
+        return MOD_ALT_GR
+    if sym in (
+        KEYSYM_ISO_LEVEL5_SHIFT,
+        KEYSYM_ISO_LEVEL5_LATCH,
+        KEYSYM_ISO_LEVEL5_LOCK,
+    ):
+        return MOD_LEVEL5
     if sym in (KEYSYM_SUPER_L, KEYSYM_SUPER_R):
         return MOD_SUPER
     return 0
@@ -179,6 +212,10 @@ def format_key_binding(keysym: int, modifiers: int) -> str:
         parts.append("Alt")
     if modifiers & MOD_SUPER:
         parts.append("Super")
+    if modifiers & MOD_ALT_GR:
+        parts.append("AltGr")
+    if modifiers & MOD_LEVEL5:
+        parts.append("Level5")
     if modifiers & MOD_SHIFT:
         parts.append("Shift")
     parts.append(format_keysym(keysym))
@@ -206,6 +243,10 @@ def parse_key_binding(raw: str) -> tuple[int, int]:
             modifiers |= MOD_ALT
         elif low in ("super", "meta"):
             modifiers |= MOD_SUPER
+        elif low in ("altgr", "iso_level3_shift"):
+            modifiers |= MOD_ALT_GR
+        elif low in ("level5", "iso_level5_shift"):
+            modifiers |= MOD_LEVEL5
         else:
             raise ConfigError(f"invalid key binding '{raw}'")
 
@@ -239,6 +280,8 @@ def gdk_event_to_binding(
     ctrl: bool = False,
     alt: bool = False,
     super_mod: bool = False,
+    altgr: bool = False,
+    level5: bool = False,
 ) -> Optional[str]:
     """Converts a GTK4 keyval + modifier flags into a canonical `my-ime` key binding."""
     if keyval <= 0 or keyval in (KEYSYM_CAPS_LOCK, KEYSYM_SHIFT_LOCK):
@@ -253,8 +296,12 @@ def gdk_event_to_binding(
         modifiers |= MOD_ALT
     if super_mod:
         modifiers |= MOD_SUPER
+    if altgr:
+        modifiers |= MOD_ALT_GR
+    if level5:
+        modifiers |= MOD_LEVEL5
 
-    # Strip a modifier key's own bit so solo Right Alt formats as `Alt_R`, not `Alt+Alt_R`.
+    # Strip a modifier key's own bit so solo Right Alt / AltGr formats as `Alt_R` / `ISO_Level3_Shift`.
     self_mod = self_modifier_for_keysym(keyval)
     if self_mod:
         modifiers &= ~self_mod

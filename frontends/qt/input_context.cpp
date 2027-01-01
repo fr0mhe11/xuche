@@ -15,8 +15,10 @@
 
 namespace {
 
-// XKB/X11 CapsLock modifier mask bit (LockMask = 1 << 1).
+// XKB/X11 modifier mask bits (`LockMask = 1 << 1`, `Mod5Mask = 1 << 7` for AltGr).
 constexpr uint32_t kNativeCapsLockMask = 1u << 1;
+constexpr uint32_t kNativeMod5Mask = 1u << 7;
+constexpr uint32_t kKeysymIsoLevel5Shift = 0xfe11u;
 
 uint32_t normalizeScanCode(quint32 nativeScanCode) {
     return (nativeScanCode >= 8u)
@@ -24,7 +26,7 @@ uint32_t normalizeScanCode(quint32 nativeScanCode) {
         : static_cast<uint32_t>(nativeScanCode);
 }
 
-uint32_t mapModifiers(Qt::KeyboardModifiers qtMods, quint32 nativeMods) {
+uint32_t mapModifiers(Qt::KeyboardModifiers qtMods, quint32 nativeMods, bool level5Held) {
     uint32_t mods = 0u;
     if (qtMods.testFlag(Qt::ShiftModifier)) {
         mods |= MY_IME_MOD_SHIFT;
@@ -40,6 +42,12 @@ uint32_t mapModifiers(Qt::KeyboardModifiers qtMods, quint32 nativeMods) {
     }
     if ((nativeMods & kNativeCapsLockMask) != 0u) {
         mods |= MY_IME_MOD_CAPS_LOCK;
+    }
+    if (qtMods.testFlag(Qt::GroupSwitchModifier) || (nativeMods & kNativeMod5Mask) != 0u) {
+        mods |= MY_IME_MOD_ALT_GR;
+    }
+    if (level5Held) {
+        mods |= MY_IME_MOD_LEVEL5;
     }
     return mods;
 }
@@ -197,6 +205,7 @@ bool MyImeInputContext::applyResponse(QObject *target, MyImeKeyResponse &resp) {
 }
 
 void MyImeInputContext::reset() {
+    level5_held_ = false;
     if (client_ == nullptr) {
         return;
     }
@@ -299,7 +308,11 @@ bool MyImeInputContext::filterEvent(const QEvent *event) {
     if (keysym == 0u) {
         keysym = fallbackKeysym(keyEvent);
     }
-    const uint32_t modifiers = mapModifiers(keyEvent->modifiers(), keyEvent->nativeModifiers());
+    if (keysym == kKeysymIsoLevel5Shift) {
+        level5_held_ = pressed;
+    }
+    const uint32_t modifiers =
+        mapModifiers(keyEvent->modifiers(), keyEvent->nativeModifiers(), level5_held_);
 
     MyImeKeyResponse resp =
         my_ime_client_key_event(client_, keycode, keysym, modifiers, pressed);
@@ -317,6 +330,8 @@ void MyImeInputContext::setFocusObject(QObject *object) {
     if (!has_focus_object_ && nextTarget == nullptr) {
         return;
     }
+
+    level5_held_ = false;
 
     if (has_focus_object_ && client_ != nullptr) {
         MyImeKeyResponse resp = my_ime_client_focus_out(client_);

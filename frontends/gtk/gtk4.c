@@ -37,6 +37,13 @@ static gboolean my_ime_gtk4_filter_keypress(GtkIMContext *context, GdkEvent *eve
     uint32_t keycode = my_ime_normalize_keycode((guint16)gdk_key_event_get_keycode(event));
     uint32_t keysym = (uint32_t)gdk_key_event_get_keyval(event);
     uint32_t modifiers = my_ime_gdk_modifiers_to_flags(gdk_event_get_modifier_state(event));
+    guint level = gdk_key_event_get_level(event);
+    if (level == 2u || level == 3u) {
+        modifiers |= MY_IME_MOD_ALT_GR;
+    } else if (level >= 4u) {
+        modifiers |= MY_IME_MOD_LEVEL5;
+    }
+    my_ime_gtk_track_level_modifiers(self, keysym, pressed, &modifiers);
 
     MyImeKeyResponse resp =
         my_ime_client_key_event(self->client, keycode, keysym, modifiers, pressed);

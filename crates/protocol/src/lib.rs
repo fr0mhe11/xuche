@@ -62,13 +62,22 @@ bitflags! {
         const ALT       = 1 << 2;
         const SUPER     = 1 << 3;
         const CAPS_LOCK = 1 << 4;
+        const ALT_GR    = 1 << 5;
+        const LEVEL5    = 1 << 6;
     }
 }
 
 impl Modifiers {
-    /// Returns true if any shortcut modifier (`CTRL`, `ALT`, or `SUPER`) is held.
+    /// Returns true if any shortcut or alternate-level modifier (`CTRL`, `ALT`,
+    /// `SUPER`, `ALT_GR`, or `LEVEL5`) is held.
     pub const fn has_shortcut(self) -> bool {
-        self.intersects(Self::CTRL.union(Self::ALT).union(Self::SUPER))
+        self.intersects(
+            Self::CTRL
+                .union(Self::ALT)
+                .union(Self::SUPER)
+                .union(Self::ALT_GR)
+                .union(Self::LEVEL5),
+        )
     }
 }
 
@@ -302,6 +311,22 @@ mod tests {
         assert!(Modifiers::CTRL.has_shortcut());
         assert!(Modifiers::ALT.has_shortcut());
         assert!(Modifiers::SUPER.has_shortcut());
+        assert!(Modifiers::ALT_GR.has_shortcut());
+        assert!(Modifiers::LEVEL5.has_shortcut());
         assert!((Modifiers::SHIFT | Modifiers::CTRL).has_shortcut());
+        assert!((Modifiers::SHIFT | Modifiers::ALT_GR).has_shortcut());
+    }
+
+    #[test]
+    fn keysym_is_modifier_covers_level3_level5_and_mode_switch() {
+        assert!(keysym::is_modifier(keysym::ISO_LEVEL3_SHIFT));
+        assert!(keysym::is_modifier(keysym::ISO_LEVEL3_LATCH));
+        assert!(keysym::is_modifier(keysym::ISO_LEVEL3_LOCK));
+        assert!(keysym::is_modifier(keysym::ISO_LEVEL5_SHIFT));
+        assert!(keysym::is_modifier(keysym::ISO_LEVEL5_LATCH));
+        assert!(keysym::is_modifier(keysym::ISO_LEVEL5_LOCK));
+        assert!(keysym::is_modifier(keysym::MODE_SWITCH));
+        assert!(!keysym::is_modifier(keysym::SPACE));
+        assert!(!keysym::is_modifier(b'a' as u32));
     }
 }

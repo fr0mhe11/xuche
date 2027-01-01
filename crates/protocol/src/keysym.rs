@@ -21,9 +21,15 @@ pub const PAGE_DOWN: u32 = 0xff56;
 pub const END: u32 = 0xff57;
 pub const INSERT: u32 = 0xff63;
 
+pub const MODE_SWITCH: u32 = 0xff7e;
 pub const KP_ENTER: u32 = 0xff8d;
 
 pub const ISO_LEVEL3_SHIFT: u32 = 0xfe03;
+pub const ISO_LEVEL3_LATCH: u32 = 0xfe04;
+pub const ISO_LEVEL3_LOCK: u32 = 0xfe05;
+pub const ISO_LEVEL5_SHIFT: u32 = 0xfe11;
+pub const ISO_LEVEL5_LATCH: u32 = 0xfe12;
+pub const ISO_LEVEL5_LOCK: u32 = 0xfe13;
 
 pub const SHIFT_L: u32 = 0xffe1;
 pub const SHIFT_R: u32 = 0xffe2;
@@ -43,8 +49,15 @@ pub const HYPER_R: u32 = 0xffee;
 /// Returns true if `keysym` is a standalone modifier key.
 ///
 /// Modifier-only key presses (e.g. pressing Shift before typing a doubled
-/// consonant like `ㄲ`) must not flush an active composition unless explicitly
-/// bound as a toggle key (such as `Alt_R`).
+/// consonant like `ㄲ`, or pressing AltGr/Level5 before a level-shifted symbol)
+/// must not flush an active composition unless explicitly bound as a toggle key
+/// (such as `Alt_R`).
 pub const fn is_modifier(keysym: u32) -> bool {
-    matches!(keysym, SHIFT_L..=HYPER_R | ISO_LEVEL3_SHIFT)
+    matches!(
+        keysym,
+        SHIFT_L..=HYPER_R
+            | ISO_LEVEL3_SHIFT..=ISO_LEVEL3_LOCK
+            | ISO_LEVEL5_SHIFT..=ISO_LEVEL5_LOCK
+            | MODE_SWITCH
+    )
 }

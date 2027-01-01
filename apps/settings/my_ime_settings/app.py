@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 import os
 from pathlib import Path
+import re
 import subprocess
 import threading
 from typing import Optional
@@ -38,6 +39,89 @@ from .ipc import (  # noqa: E402
     run_cli_action,
 )
 from .key_dialog import KeyCaptureDialog  # noqa: E402
+
+
+_KNOWN_XKB_LABELS: dict[str, str] = {
+    "us": "English (US)",
+    "us+intl": "English (US, Intl)",
+    "us+altgr-intl": "English (US, AltGr Intl)",
+    "us+dvorak": "English (US, Dvorak)",
+    "us+dvp": "English (US, Programmer Dvorak)",
+    "us+colemak": "English (US, Colemak)",
+    "us+workman": "English (US, Workman)",
+    "gb": "English (UK)",
+    "gb+extd": "English (UK, Extended)",
+    "ie": "English (Ireland)",
+    "ca": "English / French (Canada)",
+    "de": "German (QWERTZ)",
+    "fr": "French (AZERTY)",
+}
+
+_GSETTINGS_XKB_RE = re.compile(r"\('xkb',\s*'([^']+)'\)")
+
+
+def format_xkb_layout_label(spec: str) -> str:
+    """Formats an XKB layout spec (e.g. `gb`, `us+intl`) for human display."""
+    cleaned = spec.strip()
+    if not cleaned:
+        return "System Default"
+    friendly = _KNOWN_XKB_LABELS.get(cleaned)
+    if friendly:
+        return f"{friendly} ({cleaned})"
+    return cleaned
+
+
+def parse_gsettings_xkb_layout(output: str) -> Optional[str]:
+    """Extracts the first XKB layout spec from `gsettings get org.gnome.desktop.input-sources sources`."""
+    match = _GSETTINGS_XKB_RE.search(output)
+    if match:
+        return match.group(1).strip() or None
+    return None
+
+
+def parse_localectl_xkb_layout(output: str) -> Optional[str]:
+    """Extracts `layout[+variant]` from `localectl status` output."""
+    layout: Optional[str] = None
+    variant: Optional[str] = None
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("X11 Layout:"):
+            raw = stripped.split(":", 1)[1].strip().split(",")[0].strip()
+            if raw and raw != "(unset)":
+                layout = raw
+        elif stripped.startswith("X11 Variant:"):
+            raw = stripped.split(":", 1)[1].strip().split(",")[0].strip()
+            if raw and raw != "(unset)":
+                variant = raw
+    if not layout:
+        return None
+    return f"{layout}+{variant}" if variant else layout
+
+
+def detect_os_latin_layout() -> str:
+    """Best-effort detection of the active OS/DE XKB Latin keyboard layout."""
+    for cmd, parser in (
+        (
+            ["gsettings", "get", "org.gnome.desktop.input-sources", "sources"],
+            parse_gsettings_xkb_layout,
+        ),
+        (["localectl", "status"], parse_localectl_xkb_layout),
+    ):
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and proc.stdout:
+            spec = parser(proc.stdout)
+            if spec:
+                return format_xkb_layout_label(spec)
+    return "System Default"
 
 
 def is_gnome_wayland_session(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -277,6 +361,18 @@ class SettingsWindow(Adw.ApplicationWindow):
         self._ssang_row.set_subtitle_lines(0)
         self._ssang_row.connect("notify::active", self._on_ssang_changed)
         group.add(self._ssang_row)
+
+        self._latin_layout_row = Adw.ActionRow(
+            title="English / Latin Layout",
+            subtitle="Follows your OS / desktop keyboard settings (including AltGr & dead keys)",
+        )
+        self._latin_layout_row.set_title_lines(0)
+        self._latin_layout_row.set_subtitle_lines(0)
+        self._latin_layout_label = Gtk.Label(label=detect_os_latin_layout())
+        self._latin_layout_label.add_css_class("dim-label")
+        self._latin_layout_label.set_valign(Gtk.Align.CENTER)
+        self._latin_layout_row.add_suffix(self._latin_layout_label)
+        group.add(self._latin_layout_row)
 
         container.append(group)
 
@@ -537,6 +633,7 @@ class SettingsWindow(Adw.ApplicationWindow):
     def _on_window_active_changed(self, _win: Gtk.Window, _pspec: object) -> None:
         if self.is_active() and not self._busy_action:
             self._refresh_daemon_status()
+            self._latin_layout_label.set_label(detect_os_latin_layout())
 
     def _on_close_request(self, _win: Gtk.Window) -> bool:
         if self._allow_close or not self._has_unsaved_changes():

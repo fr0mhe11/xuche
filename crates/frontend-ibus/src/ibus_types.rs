@@ -10,7 +10,10 @@ pub const IBUS_SHIFT_MASK: u32 = 1 << 0;
 pub const IBUS_LOCK_MASK: u32 = 1 << 1;
 pub const IBUS_CONTROL_MASK: u32 = 1 << 2;
 pub const IBUS_MOD1_MASK: u32 = 1 << 3; // Alt
+// `1 << 4` is Mod2 (NumLock) and must never be treated as a shortcut modifier.
+pub const IBUS_MOD3_MASK: u32 = 1 << 5; // Level5 (ISO_Level5_Shift)
 pub const IBUS_MOD4_MASK: u32 = 1 << 6; // Super on X11/GDK
+pub const IBUS_MOD5_MASK: u32 = 1 << 7; // AltGr (ISO_Level3_Shift)
 pub const IBUS_SUPER_MASK: u32 = 1 << 26;
 pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
 
@@ -104,6 +107,12 @@ pub const fn parse_ibus_state(state: u32) -> (Modifiers, bool) {
     }
     if state & (IBUS_SUPER_MASK | IBUS_MOD4_MASK) != 0 {
         mods = mods.union(Modifiers::SUPER);
+    }
+    if state & IBUS_MOD5_MASK != 0 {
+        mods = mods.union(Modifiers::ALT_GR);
+    }
+    if state & IBUS_MOD3_MASK != 0 {
+        mods = mods.union(Modifiers::LEVEL5);
     }
     let pressed = (state & IBUS_RELEASE_MASK) == 0;
     (mods, pressed)
@@ -364,6 +373,10 @@ mod tests {
         assert_eq!(parse_ibus_state(IBUS_CONTROL_MASK), (Modifiers::CTRL, true));
         assert_eq!(parse_ibus_state(IBUS_MOD1_MASK), (Modifiers::ALT, true));
         assert_eq!(parse_ibus_state(IBUS_SUPER_MASK), (Modifiers::SUPER, true));
+        assert_eq!(parse_ibus_state(IBUS_MOD5_MASK), (Modifiers::ALT_GR, true));
+        assert_eq!(parse_ibus_state(IBUS_MOD3_MASK), (Modifiers::LEVEL5, true));
+        // Mod2 (NumLock = 1 << 4) must not map to any shortcut modifier.
+        assert_eq!(parse_ibus_state(1 << 4), (Modifiers::empty(), true));
 
         // Release mask (1 << 30) must yield pressed = false while preserving modifiers.
         assert_eq!(
@@ -380,6 +393,8 @@ mod tests {
                     | IBUS_LOCK_MASK
                     | IBUS_CONTROL_MASK
                     | IBUS_MOD1_MASK
+                    | IBUS_MOD3_MASK
+                    | IBUS_MOD5_MASK
                     | IBUS_SUPER_MASK
             ),
             (
@@ -387,6 +402,8 @@ mod tests {
                     | Modifiers::CAPS_LOCK
                     | Modifiers::CTRL
                     | Modifiers::ALT
+                    | Modifiers::LEVEL5
+                    | Modifiers::ALT_GR
                     | Modifiers::SUPER,
                 true
             )

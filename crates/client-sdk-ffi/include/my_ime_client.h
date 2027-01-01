@@ -27,6 +27,8 @@ typedef enum MyImeProtocol {
 #define MY_IME_MOD_ALT       ((uint32_t)(1u << 2))
 #define MY_IME_MOD_SUPER     ((uint32_t)(1u << 3))
 #define MY_IME_MOD_CAPS_LOCK ((uint32_t)(1u << 4))
+#define MY_IME_MOD_ALT_GR    ((uint32_t)(1u << 5))
+#define MY_IME_MOD_LEVEL5    ((uint32_t)(1u << 6))
 
 /**
  * Atomic response from a key event, focus-out, or reset operation.

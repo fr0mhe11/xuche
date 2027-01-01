@@ -108,7 +108,14 @@ const fn self_modifier_for_keysym(sym: u32) -> Option<Modifiers> {
     match sym {
         keysym::SHIFT_L | keysym::SHIFT_R => Some(Modifiers::SHIFT),
         keysym::CONTROL_L | keysym::CONTROL_R => Some(Modifiers::CTRL),
-        keysym::ALT_L | keysym::ALT_R | keysym::ISO_LEVEL3_SHIFT => Some(Modifiers::ALT),
+        keysym::ALT_L | keysym::ALT_R => Some(Modifiers::ALT),
+        keysym::ISO_LEVEL3_SHIFT
+        | keysym::ISO_LEVEL3_LATCH
+        | keysym::ISO_LEVEL3_LOCK
+        | keysym::MODE_SWITCH => Some(Modifiers::ALT_GR),
+        keysym::ISO_LEVEL5_SHIFT | keysym::ISO_LEVEL5_LATCH | keysym::ISO_LEVEL5_LOCK => {
+            Some(Modifiers::LEVEL5)
+        }
         keysym::SUPER_L | keysym::SUPER_R => Some(Modifiers::SUPER),
         _ => None,
     }
@@ -121,6 +128,8 @@ fn parse_named_keysym(token: &str) -> Option<u32> {
         "alt_r" => Some(keysym::ALT_R),
         "alt_l" => Some(keysym::ALT_L),
         "iso_level3_shift" | "altgr" => Some(keysym::ISO_LEVEL3_SHIFT),
+        "iso_level5_shift" | "level5" => Some(keysym::ISO_LEVEL5_SHIFT),
+        "mode_switch" => Some(keysym::MODE_SWITCH),
         "shift_l" => Some(keysym::SHIFT_L),
         "shift_r" => Some(keysym::SHIFT_R),
         "control_l" | "ctrl_l" => Some(keysym::CONTROL_L),
@@ -156,6 +165,8 @@ fn format_keysym(sym: u32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         keysym::ALT_R => f.write_str("Alt_R"),
         keysym::ALT_L => f.write_str("Alt_L"),
         keysym::ISO_LEVEL3_SHIFT => f.write_str("ISO_Level3_Shift"),
+        keysym::ISO_LEVEL5_SHIFT => f.write_str("ISO_Level5_Shift"),
+        keysym::MODE_SWITCH => f.write_str("Mode_switch"),
         keysym::SHIFT_L => f.write_str("Shift_L"),
         keysym::SHIFT_R => f.write_str("Shift_R"),
         keysym::CONTROL_L => f.write_str("Control_L"),
@@ -199,6 +210,8 @@ impl FromStr for KeyBinding {
                 "ctrl" | "control" => modifiers |= Modifiers::CTRL,
                 "alt" => modifiers |= Modifiers::ALT,
                 "super" | "meta" => modifiers |= Modifiers::SUPER,
+                "altgr" | "iso_level3_shift" => modifiers |= Modifiers::ALT_GR,
+                "level5" | "iso_level5_shift" => modifiers |= Modifiers::LEVEL5,
                 _ => return Err(ConfigError::InvalidKeyBinding(s.to_string())),
             }
         }
@@ -220,6 +233,12 @@ impl fmt::Display for KeyBinding {
         }
         if self.modifiers.contains(Modifiers::SUPER) {
             f.write_str("Super+")?;
+        }
+        if self.modifiers.contains(Modifiers::ALT_GR) {
+            f.write_str("AltGr+")?;
+        }
+        if self.modifiers.contains(Modifiers::LEVEL5) {
+            f.write_str("Level5+")?;
         }
         if self.modifiers.contains(Modifiers::SHIFT) {
             f.write_str("Shift+")?;
@@ -393,15 +412,19 @@ toggle_keys = ["Hangul", "Ctrl+Space", "0xffea"]
     #[test]
     fn iso_level3_shift_and_toggle_modifier_on_release_parse_and_roundtrip() {
         let raw = r#"
-toggle_keys = ["Hangul", "ISO_Level3_Shift", "AltGr"]
+toggle_keys = ["Hangul", "ISO_Level3_Shift", "AltGr", "ISO_Level5_Shift"]
 toggle_modifier_on_release = true
 "#;
         let cfg = Config::from_toml_str(raw).expect("parse iso_level3_shift toml");
         assert!(cfg.toggle_modifier_on_release);
         assert!(cfg.is_toggle_key(keysym::ISO_LEVEL3_SHIFT, Modifiers::empty()));
-        assert!(cfg.is_toggle_key(keysym::ISO_LEVEL3_SHIFT, Modifiers::ALT));
+        assert!(cfg.is_toggle_key(keysym::ISO_LEVEL3_SHIFT, Modifiers::ALT_GR));
+        assert!(!cfg.is_toggle_key(keysym::ISO_LEVEL3_SHIFT, Modifiers::ALT));
+        assert!(cfg.is_toggle_key(keysym::ISO_LEVEL5_SHIFT, Modifiers::empty()));
+        assert!(cfg.is_toggle_key(keysym::ISO_LEVEL5_SHIFT, Modifiers::LEVEL5));
         assert_eq!(cfg.toggle_keys[1].to_string(), "ISO_Level3_Shift");
         assert_eq!(cfg.toggle_keys[2].to_string(), "ISO_Level3_Shift");
+        assert_eq!(cfg.toggle_keys[3].to_string(), "ISO_Level5_Shift");
 
         let serialized = cfg.to_toml_string().expect("serialize");
         let parsed = Config::from_toml_str(&serialized).expect("re-parse");

@@ -15,8 +15,15 @@ typedef struct _MyImeGtkContext {
     GtkIMContext *fallback;
     gchar *preedit;
     gboolean preedit_visible;
+    gboolean fallback_preedit_visible;
+    gboolean altgr_held;
+    gboolean level5_held;
     uint64_t reset_generation;
 } MyImeGtkContext;
+
+#define MY_IME_KEYSYM_ISO_LEVEL3_SHIFT 0xfe03u
+#define MY_IME_KEYSYM_ISO_LEVEL5_SHIFT 0xfe11u
+#define MY_IME_KEYSYM_MODE_SWITCH      0xff7eu
 
 typedef struct _MyImeGtkContextClass {
     GtkIMContextClass parent_class;
@@ -50,6 +57,10 @@ static inline uint32_t my_ime_gdk_modifiers_to_flags(GdkModifierType state) {
     if ((state & GDK_SUPER_MASK) != 0) {
         mods |= MY_IME_MOD_SUPER;
     }
+    /* GTK4 removed GDK_MOD5_MASK from GdkModifierType, but X11 still sets bit 7. */
+    if (((uint32_t)state & (1u << 7)) != 0u) {
+        mods |= MY_IME_MOD_ALT_GR;
+    }
 #else
     if ((state & GDK_MOD1_MASK) != 0) {
         mods |= MY_IME_MOD_ALT;
@@ -57,11 +68,48 @@ static inline uint32_t my_ime_gdk_modifiers_to_flags(GdkModifierType state) {
     if ((state & (GDK_SUPER_MASK | GDK_MOD4_MASK)) != 0) {
         mods |= MY_IME_MOD_SUPER;
     }
+    if ((state & GDK_MOD5_MASK) != 0) {
+        mods |= MY_IME_MOD_ALT_GR;
+    }
 #endif
     if ((state & GDK_LOCK_MASK) != 0) {
         mods |= MY_IME_MOD_CAPS_LOCK;
     }
     return mods;
+}
+
+/* Tracks ISO_Level3_Shift (AltGr) and ISO_Level5_Shift hold state so GTK4 Wayland
+ * (which strips Mod5 from GdkModifierType) and Level5 (without blindly mapping Mod3,
+ * which some keymaps bind to ScrollLock) report consistent flags matching
+ * `config::self_modifier_for_keysym`.
+ */
+static inline void my_ime_gtk_track_level_modifiers(
+    MyImeGtkContext *self,
+    uint32_t keysym,
+    bool pressed,
+    uint32_t *mods
+) {
+    if (keysym == MY_IME_KEYSYM_ISO_LEVEL3_SHIFT || keysym == MY_IME_KEYSYM_MODE_SWITCH) {
+        self->altgr_held = pressed ? TRUE : FALSE;
+        if (pressed) {
+            *mods |= MY_IME_MOD_ALT_GR;
+        } else {
+            *mods &= ~MY_IME_MOD_ALT_GR;
+        }
+    } else if (self->altgr_held) {
+        *mods |= MY_IME_MOD_ALT_GR;
+    }
+
+    if (keysym == MY_IME_KEYSYM_ISO_LEVEL5_SHIFT) {
+        self->level5_held = pressed ? TRUE : FALSE;
+        if (pressed) {
+            *mods |= MY_IME_MOD_LEVEL5;
+        } else {
+            *mods &= ~MY_IME_MOD_LEVEL5;
+        }
+    } else if (self->level5_held) {
+        *mods |= MY_IME_MOD_LEVEL5;
+    }
 }
 
 /* Updates local preedit buffer and emits GTK preedit lifecycle signals in strict order:
@@ -71,10 +119,23 @@ static inline uint32_t my_ime_gdk_modifiers_to_flags(GdkModifierType state) {
  */
 static inline void my_ime_gtk_set_preedit(MyImeGtkContext *self, const char *text) {
     const char *safe_text = (text != NULL) ? text : "";
+    gboolean now_visible = (safe_text[0] != '\0');
+
+    /* If fallback (dead-key / compose) preedit is active when entering Hangul
+     * preedit, reset fallback first so `preedit-start` is never emitted twice. */
+    if (!self->preedit_visible && now_visible && self->fallback_preedit_visible) {
+        if (self->fallback != NULL) {
+            gtk_im_context_reset(self->fallback);
+        }
+        if (self->fallback_preedit_visible) {
+            self->fallback_preedit_visible = FALSE;
+            g_signal_emit_by_name(self, "preedit-end");
+        }
+    }
+
     g_free(self->preedit);
     self->preedit = g_strdup(safe_text);
 
-    gboolean now_visible = (self->preedit[0] != '\0');
     if (!self->preedit_visible && now_visible) {
         self->preedit_visible = TRUE;
         g_signal_emit_by_name(self, "preedit-start");
@@ -143,6 +204,38 @@ static void my_ime_gtk_fallback_commit_cb(
     }
 }
 
+static void my_ime_gtk_fallback_preedit_start_cb(GtkIMContext *fallback, gpointer user_data) {
+    (void)fallback;
+    MyImeGtkContext *self = (MyImeGtkContext *)user_data;
+    if (self->fallback_preedit_visible) {
+        return;
+    }
+    self->fallback_preedit_visible = TRUE;
+    if (!self->preedit_visible) {
+        g_signal_emit_by_name(self, "preedit-start");
+    }
+}
+
+static void my_ime_gtk_fallback_preedit_changed_cb(GtkIMContext *fallback, gpointer user_data) {
+    (void)fallback;
+    MyImeGtkContext *self = (MyImeGtkContext *)user_data;
+    if (!self->preedit_visible) {
+        g_signal_emit_by_name(self, "preedit-changed");
+    }
+}
+
+static void my_ime_gtk_fallback_preedit_end_cb(GtkIMContext *fallback, gpointer user_data) {
+    (void)fallback;
+    MyImeGtkContext *self = (MyImeGtkContext *)user_data;
+    if (!self->fallback_preedit_visible) {
+        return;
+    }
+    self->fallback_preedit_visible = FALSE;
+    if (!self->preedit_visible) {
+        g_signal_emit_by_name(self, "preedit-end");
+    }
+}
+
 static inline void my_ime_gtk_common_init(MyImeGtkContext *self) {
     self->client = my_ime_client_new(MY_IME_PROTOCOL_GTK);
     self->fallback = gtk_im_context_simple_new();
@@ -153,9 +246,30 @@ static inline void my_ime_gtk_common_init(MyImeGtkContext *self) {
             G_CALLBACK(my_ime_gtk_fallback_commit_cb),
             self
         );
+        g_signal_connect(
+            self->fallback,
+            "preedit-start",
+            G_CALLBACK(my_ime_gtk_fallback_preedit_start_cb),
+            self
+        );
+        g_signal_connect(
+            self->fallback,
+            "preedit-changed",
+            G_CALLBACK(my_ime_gtk_fallback_preedit_changed_cb),
+            self
+        );
+        g_signal_connect(
+            self->fallback,
+            "preedit-end",
+            G_CALLBACK(my_ime_gtk_fallback_preedit_end_cb),
+            self
+        );
     }
     self->preedit = g_strdup("");
     self->preedit_visible = FALSE;
+    self->fallback_preedit_visible = FALSE;
+    self->altgr_held = FALSE;
+    self->level5_held = FALSE;
     self->reset_generation = 0u;
 }
 
@@ -169,9 +283,14 @@ static inline void my_ime_gtk_common_finalize(MyImeGtkContext *self) {
     g_free(self->preedit);
     self->preedit = NULL;
     self->preedit_visible = FALSE;
+    self->fallback_preedit_visible = FALSE;
+    self->altgr_held = FALSE;
+    self->level5_held = FALSE;
 }
 
 static inline void my_ime_gtk_common_focus_in(MyImeGtkContext *self) {
+    self->altgr_held = FALSE;
+    self->level5_held = FALSE;
     if (!my_ime_gtk_is_sensitive_purpose(GTK_IM_CONTEXT(self))) {
         my_ime_client_focus_in(self->client);
     }
@@ -182,6 +301,8 @@ static inline void my_ime_gtk_common_focus_in(MyImeGtkContext *self) {
 
 static inline void my_ime_gtk_common_focus_out(MyImeGtkContext *self) {
     self->reset_generation++;
+    self->altgr_held = FALSE;
+    self->level5_held = FALSE;
     MyImeKeyResponse resp = my_ime_client_focus_out(self->client);
     (void)my_ime_gtk_apply_response(self, &resp);
     if (self->fallback != NULL) {
@@ -191,6 +312,8 @@ static inline void my_ime_gtk_common_focus_out(MyImeGtkContext *self) {
 
 static inline void my_ime_gtk_common_reset(MyImeGtkContext *self) {
     self->reset_generation++;
+    self->altgr_held = FALSE;
+    self->level5_held = FALSE;
     MyImeKeyResponse resp = my_ime_client_reset(self->client);
     (void)my_ime_gtk_apply_response(self, &resp);
     if (self->fallback != NULL) {
@@ -218,6 +341,11 @@ static inline void my_ime_gtk_common_get_preedit_string(
     PangoAttrList **attrs,
     gint *cursor_pos
 ) {
+    if (!self->preedit_visible && self->fallback_preedit_visible && self->fallback != NULL) {
+        gtk_im_context_get_preedit_string(self->fallback, str, attrs, cursor_pos);
+        return;
+    }
+
     const gchar *text = (self->preedit != NULL) ? self->preedit : "";
     size_t byte_len = strlen(text);
 

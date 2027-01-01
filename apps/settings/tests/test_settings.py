@@ -24,10 +24,13 @@ from my_ime_settings.config_io import (  # noqa: E402
     KEYSYM_CAPS_LOCK,
     KEYSYM_HANGUL,
     KEYSYM_ISO_LEVEL3_SHIFT,
+    KEYSYM_ISO_LEVEL5_SHIFT,
+    KEYSYM_MODE_SWITCH,
     KEYSYM_SPACE,
     SettingsConfig,
     gdk_event_to_binding,
     human_label_for_binding,
+    is_modifier_keysym,
     load_config_or_default,
     normalize_key_binding,
     parse_key_binding,
@@ -91,12 +94,29 @@ compose_choseong_ssang = true
             parse_key_binding("   ")
 
     def test_gdk_event_translation_and_human_labels(self) -> None:
-        # Solo modifier strips its own modifier bit (Alt+Alt_R -> Alt_R).
+        # Solo modifier strips its own modifier bit (Alt+Alt_R -> Alt_R, AltGr+ISO_Level3_Shift -> ISO_Level3_Shift).
         self.assertEqual(gdk_event_to_binding(KEYSYM_ALT_R, alt=True), "Alt_R")
         self.assertEqual(
-            gdk_event_to_binding(KEYSYM_ISO_LEVEL3_SHIFT, alt=True),
+            gdk_event_to_binding(KEYSYM_ISO_LEVEL3_SHIFT, altgr=True),
             "ISO_Level3_Shift",
         )
+        self.assertEqual(
+            gdk_event_to_binding(KEYSYM_ISO_LEVEL5_SHIFT, level5=True),
+            "ISO_Level5_Shift",
+        )
+        self.assertEqual(
+            gdk_event_to_binding(KEYSYM_MODE_SWITCH, altgr=True),
+            "Mode_switch",
+        )
+        self.assertEqual(
+            gdk_event_to_binding(KEYSYM_SPACE, altgr=True), "AltGr+Space"
+        )
+        self.assertEqual(
+            gdk_event_to_binding(KEYSYM_SPACE, level5=True), "Level5+Space"
+        )
+        self.assertTrue(is_modifier_keysym(KEYSYM_ISO_LEVEL3_SHIFT))
+        self.assertTrue(is_modifier_keysym(KEYSYM_ISO_LEVEL5_SHIFT))
+        self.assertTrue(is_modifier_keysym(KEYSYM_MODE_SWITCH))
         self.assertEqual(gdk_event_to_binding(KEYSYM_HANGUL), "Hangul")
         self.assertEqual(
             gdk_event_to_binding(KEYSYM_SPACE, shift=True), "Shift+Space"
@@ -107,8 +127,11 @@ compose_choseong_ssang = true
         )
         self.assertIsNone(gdk_event_to_binding(KEYSYM_CAPS_LOCK))
         self.assertEqual(normalize_key_binding("shift+ctrl+space"), "Ctrl+Shift+Space")
+        self.assertEqual(normalize_key_binding("altgr+space"), "AltGr+Space")
+        self.assertEqual(normalize_key_binding("level5+space"), "Level5+Space")
         self.assertEqual(human_label_for_binding("Shift+Space"), "Shift + Space")
         self.assertEqual(human_label_for_binding("Alt_R"), "Right Alt (한/영)")
+        self.assertEqual(human_label_for_binding("ISO_Level5_Shift"), "Level 5 Shift")
 
     def test_load_missing_and_atomic_save(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -249,7 +272,13 @@ class CrossLanguageDaemonE2eTests(unittest.TestCase):
                     layout="sebeolsik_390",
                     mode_scope="per_context",
                     initial_mode="hangul",
-                    toggle_keys=["Hangul", "ISO_Level3_Shift", "Ctrl+Space"],
+                    toggle_keys=[
+                        "Hangul",
+                        "ISO_Level3_Shift",
+                        "ISO_Level5_Shift",
+                        "AltGr+Space",
+                        "Ctrl+Space",
+                    ],
                     toggle_modifier_on_release=True,
                     flexible_compose_order=True,
                     compose_choseong_ssang=True,
@@ -277,12 +306,38 @@ class CrossLanguageDaemonE2eTests(unittest.TestCase):
 class GtkModuleImportTests(unittest.TestCase):
     def test_app_and_dialog_modules_import_and_parse_args(self) -> None:
         from my_ime_settings.app import (  # noqa: PLC0415
+            format_xkb_layout_label,
             is_gnome_wayland_session,
             parse_cli_args,
+            parse_gsettings_xkb_layout,
+            parse_localectl_xkb_layout,
         )
         from my_ime_settings.key_dialog import KeyCaptureDialog  # noqa: PLC0415
 
         self.assertIsNotNone(KeyCaptureDialog)
+        self.assertEqual(
+            parse_gsettings_xkb_layout("[('xkb', 'gb'), ('ibus', 'my-ime')]"),
+            "gb",
+        )
+        self.assertEqual(
+            parse_gsettings_xkb_layout("[('xkb', 'us+intl'), ('ibus', 'my-ime')]"),
+            "us+intl",
+        )
+        self.assertIsNone(parse_gsettings_xkb_layout("[('ibus', 'my-ime')]"))
+        self.assertEqual(
+            parse_localectl_xkb_layout(
+                "   System Locale: LANG=en_US.UTF-8\n"
+                "      X11 Layout: gb,us\n"
+                "     X11 Variant: extd,\n"
+            ),
+            "gb+extd",
+        )
+        self.assertEqual(format_xkb_layout_label("gb"), "English (UK) (gb)")
+        self.assertEqual(
+            format_xkb_layout_label("us+colemak"),
+            "English (US, Colemak) (us+colemak)",
+        )
+        self.assertEqual(format_xkb_layout_label("se"), "se")
         ns, extra = parse_cli_args(
             ["my-ime-settings", "--config", "/tmp/a.toml", "--socket-dir", "/tmp/s", "--gapplication-service"]
         )

@@ -33,6 +33,7 @@ static gboolean my_ime_gtk3_filter_keypress(GtkIMContext *context, GdkEventKey *
     uint32_t keycode = my_ime_normalize_keycode(event->hardware_keycode);
     uint32_t keysym = (uint32_t)event->keyval;
     uint32_t modifiers = my_ime_gdk_modifiers_to_flags((GdkModifierType)event->state);
+    my_ime_gtk_track_level_modifiers(self, keysym, pressed, &modifiers);
 
     MyImeKeyResponse resp =
         my_ime_client_key_event(self->client, keycode, keysym, modifiers, pressed);

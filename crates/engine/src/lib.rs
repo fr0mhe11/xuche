@@ -1733,4 +1733,106 @@ mod tests {
         assert_eq!(bs.commit.as_deref(), Some("ㅂ"));
         assert_eq!(bs.preedit.as_deref(), Some("ㅅ"));
     }
+
+    #[test]
+    fn altgr_and_level5_flush_active_hangul_and_bypass_physical_lookup() {
+        use protocol::keycode::*;
+
+        // 1. Default Dubeolsik: composing "한", pressing AltGr alone keeps preedit,
+        //    then AltGr+e (é) flushes "한" and bypasses instead of typing ㄷ.
+        let mut eng = hangul_engine();
+        for (kc, sym) in [(KEY_G, b'g'), (KEY_K, b'k'), (KEY_S, b's')] {
+            eng.process_key(kc, sym as u32, Modifiers::empty(), true);
+        }
+        assert_eq!(eng.preedit(), "한");
+
+        assert_eq!(
+            eng.process_key(100, keysym::ISO_LEVEL3_SHIFT, Modifiers::empty(), true),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.preedit(), "한");
+
+        assert_eq!(
+            eng.process_key(KEY_E, 0x00e9, Modifiers::ALT_GR, true),
+            KeyResponse::flush_and_bypass("한".into())
+        );
+        assert!(!eng.has_preedit());
+        assert_eq!(eng.mode(), InputMode::Hangul);
+
+        // 2. Sebeolsik 390: physical KEY_4 normally maps to ㅛ, but AltGr+4 (€) must flush & bypass.
+        let cfg_390 = Config {
+            layout: config::HangulLayout::Sebeolsik390,
+            ..Config::default()
+        };
+        let mut eng_390 = HangulEngine::with_mode(cfg_390, InputMode::Hangul);
+        eng_390.process_key(KEY_K, b'k' as u32, Modifiers::empty(), true);
+        eng_390.process_key(KEY_F, b'f' as u32, Modifiers::empty(), true);
+        assert_eq!(eng_390.preedit(), "가");
+
+        assert_eq!(
+            eng_390.process_key(KEY_4, 0x20ac, Modifiers::ALT_GR, true),
+            KeyResponse::flush_and_bypass("가".into())
+        );
+        assert!(!eng_390.has_preedit());
+
+        // 3. Level5 modifier press preserves preedit; Level5+key flushes & bypasses.
+        eng_390.process_key(KEY_K, b'k' as u32, Modifiers::empty(), true);
+        assert_eq!(
+            eng_390.process_key(0, keysym::ISO_LEVEL5_SHIFT, Modifiers::empty(), true),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng_390.preedit(), "ㄱ");
+        assert_eq!(
+            eng_390.process_key(KEY_K, 0x2192, Modifiers::LEVEL5, true),
+            KeyResponse::flush_and_bypass("ㄱ".into())
+        );
+    }
+
+    #[test]
+    fn altgr_toggle_on_release_toggles_on_solo_tap_but_bypasses_chords() {
+        use protocol::keycode::*;
+
+        let cfg = Config::from_toml_str(
+            r#"
+toggle_keys = ["Hangul", "AltGr", "Shift+Space"]
+toggle_modifier_on_release = true
+"#,
+        )
+        .expect("parse AltGr release-toggle config");
+        let mut eng = HangulEngine::with_mode(cfg, InputMode::Hangul);
+
+        // 1. Chord AltGr+e while composing "한": cancels pending toggle, flushes "한", stays Hangul.
+        for (kc, sym) in [(KEY_G, b'g'), (KEY_K, b'k'), (KEY_S, b's')] {
+            eng.process_key(kc, sym as u32, Modifiers::empty(), true);
+        }
+        assert_eq!(
+            eng.process_key(100, keysym::ISO_LEVEL3_SHIFT, Modifiers::ALT_GR, true),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            eng.process_key(KEY_E, 0x00e9, Modifiers::ALT_GR, true),
+            KeyResponse::flush_and_bypass("한".into())
+        );
+        assert_eq!(
+            eng.process_key(KEY_E, 0x00e9, Modifiers::ALT_GR, false),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            eng.process_key(100, keysym::ISO_LEVEL3_SHIFT, Modifiers::empty(), false),
+            KeyResponse::bypass()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+
+        // 2. Solo AltGr press+release flushes preedit and toggles Hangul -> Latin.
+        eng.process_key(KEY_R, b'r' as u32, Modifiers::empty(), true);
+        assert_eq!(
+            eng.process_key(100, keysym::ISO_LEVEL3_SHIFT, Modifiers::ALT_GR, true),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            eng.process_key(100, keysym::ISO_LEVEL3_SHIFT, Modifiers::empty(), false),
+            KeyResponse::flush_and_bypass("ㄱ".into())
+        );
+        assert_eq!(eng.mode(), InputMode::Latin);
+    }
 }
