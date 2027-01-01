@@ -13,7 +13,10 @@ use xim::{CommitData, ErrorCode, InputStyle, Request};
 
 use crate::keymap::{normalize_x11_keycode, X11Keymap};
 use crate::log::{log_debug, log_info, log_warn};
-use crate::session::{is_synthetic_x11_repeat_release, key_event_to_xim, IcKey, IcSyncMachine};
+use crate::session::{
+    is_synthetic_x11_repeat_release, is_synthetic_xim_placeholder, key_event_to_xim, IcKey,
+    IcSyncMachine,
+};
 use crate::transport::{IcInfo, TransportError, XimCallback, XimTransport};
 
 // X11 KeyPressMask (1 << 0) | KeyReleaseMask (1 << 1)
@@ -248,6 +251,25 @@ impl XimHandler {
                 KEY_RELEASE_EVENT => false,
                 _ => continue,
             };
+
+            // X11 hardware keycodes are 8..=255; `detail == 0` is a synthetic `libX11`
+            // `XIM_COMMIT` placeholder that re-entered `XFilterEvent`. Bypass directly
+            // without invoking `daemon` so active Hangul composition is not flushed,
+            // while letting the client consume the commit string via `Xutf8LookupString`.
+            if is_synthetic_xim_placeholder(&xev) {
+                log_debug!(
+                    "ForwardEvent im={} ic={} pressed={} detail=0 (synthetic XIM placeholder) -> bypassed",
+                    key.input_method_id,
+                    key.input_context_id,
+                    pressed
+                );
+                session.sync.enqueue_key_response(
+                    &protocol::KeyResponse::bypass(),
+                    Some(key_event_to_xim(&xev)),
+                    false,
+                );
+                continue;
+            }
 
             // X11 non-detectable auto-repeat synthesizes KeyRelease(detail, T)
             // immediately before KeyPress(detail, T). Skip forwarding the fake

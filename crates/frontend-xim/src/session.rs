@@ -48,6 +48,14 @@ pub fn utf8_to_compound_text(text: &str) -> Vec<u8> {
     out
 }
 
+/// Returns `true` when `xev` is a synthetic `libX11` XIM placeholder (`detail == 0`,
+/// e.g. `XIM_COMMIT` lookup event re-entering `XFilterEvent`). Valid X11 hardware
+/// keycodes are always in `8..=255`, so `detail == 0` must bypass `daemon` without
+/// flushing active Hangul composition (matching `kime`).
+pub const fn is_synthetic_xim_placeholder(xev: &KeyPressEvent) -> bool {
+    xev.detail == 0
+}
+
 /// Returns `true` when `release` is an X11 non-detectable auto-repeat synthetic
 /// `KeyRelease` immediately followed by a `KeyPress` with the same `detail` and `time`.
 pub const fn is_synthetic_x11_repeat_release(
@@ -975,5 +983,13 @@ mod tests {
         assert!(matches!(reqs[4], Request::PreeditDraw { caret: 1, .. }));
         assert!(sm.has_active_preedit());
         assert!(!sm.is_waiting_sync());
+    }
+
+    #[test]
+    fn synthetic_xim_placeholder_detects_detail_zero_only() {
+        let placeholder = sample_key_event(KEY_PRESS_EVENT, 0);
+        let real_key = sample_key_event(KEY_PRESS_EVENT, 27);
+        assert!(is_synthetic_xim_placeholder(&placeholder));
+        assert!(!is_synthetic_xim_placeholder(&real_key));
     }
 }
