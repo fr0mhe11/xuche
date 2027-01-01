@@ -49,7 +49,9 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
-#[tokio::main]
+// Single-threaded event loop eliminates cross-thread wakeup jitter and idle
+// worker stacks while all hot-path socket I/O stays fully async.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = match parse_args() {
         Ok(args) => args,

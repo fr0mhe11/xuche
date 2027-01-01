@@ -9,6 +9,7 @@
   - **Module independence:** Keep each protocol/DE target decoupled (`frontend-ibus` for non-GNOME standalone IBus vs `frontend-ibus-engine` for GNOME's native `ibus-daemon`) rather than coupling distinct protocol lifecycles to share minor wire boilerplate.
 - **Central Daemon & Engine (`daemon` + `engine`):** Single source of truth owning `ContextManager`, pure-Rust `HangulEngine` instances, configuration, IPC servers, and **all cross-frontend input policies** (Hangul composition, `Global`/`PerContext` mode sync, `toggle_modifier_on_release`, and held toggle-key repeat suppression).
   - **Placement Rule:** If a rule or fix applies across 2+ frontends, implement it once in `engine`, `daemon`, or `client-sdk`—NEVER copy-paste policy logic into each frontend.
+  - **Single-Threaded Runtime & Future Dictionaries:** `my-ime-daemon` runs on a single-threaded Tokio event loop (`flavor = "current_thread"`) to avoid cross-thread wakeup jitter and idle worker stacks. Never run heavy blocking disk parsing or network/ML work directly on the event loop; when adding Hanja/Emoji/symbol dictionaries later, pre-compile them into static Rust tables via `build.rs` (matching `kime`) or use read-only `mmap` so lookups stay microsecond-scale and non-blocking.
 - **Modular Output Receivers (`output-*`):** Decoupled UI/QoL subscribers consuming `events.sock`:
   - Wayland cursor popups: `input_popup_surface` sharing the `frontend-wayland` connection.
   - GNOME / X11 cursor popups: native IBus lookup/aux text (via `frontend-ibus-engine`), `output-gnome-kimpanel`, or `output-x11-popup`.
@@ -26,7 +27,7 @@ No circular dependencies allowed:
   - `crates/protocol`: IPC message schemas, XKB keysym/evdev keycode types, `Modifiers` bitflags, socket path helpers.
   - `crates/config`: TOML config schema & loader (toggle keys, layout, `Global` vs `PerContext` mode).
   - `crates/engine`: Pure, deterministic Hangul automaton (zero OS/socket deps).
-  - `crates/daemon`: Central async server (`tokio`) owning `ContextManager`, `input.sock`, and `events.sock`.
+  - `crates/daemon`: Central async server (`tokio` `current_thread`) owning `ContextManager`, `input.sock`, and `events.sock`.
   - `crates/client-sdk`: Pure `std` synchronous client library (zero async runtime; 50ms Fail-Open timeout, lazy auto-reconnect, output subscriber).
   - `crates/client-sdk-ffi`: Pure `std` C-ABI shared library (`libmy_ime_client.so` + `include/my_ime_client.h`, `catch_unwind`-safe).
   - `crates/output-cli`: Pure `std` terminal event monitor.

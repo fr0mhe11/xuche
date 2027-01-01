@@ -4,8 +4,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
-use client_sdk::{query_status, reload_config, request_shutdown, InputClient};
+use client_sdk::{query_status, reload_config, request_shutdown, InputClient, OutputSubscriber};
 use config::Config;
 use daemon::start_server_with_config_path;
 use protocol::keycode::*;
@@ -132,4 +135,85 @@ flexible_compose_order = true
     running.shutdown().await;
     assert!(!pid_file.exists());
     assert!(!input_sock.exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn current_thread_runtime_handles_concurrent_input_events_reload_and_shutdown() {
+    let dir = TempCtrlDir::new("current-thread");
+    dir.write_config(
+        r#"
+layout = "dubeolsik"
+initial_mode = "hangul"
+flexible_compose_order = false
+"#,
+    );
+    let initial_cfg = Config::load_from_path(dir.config_path()).expect("load initial config");
+    let running = start_server_with_config_path(dir.path(), initial_cfg, Some(dir.config_path()))
+        .expect("start daemon on current_thread");
+
+    let sub_dir = dir.path().to_path_buf();
+    let (sub_connected_tx, sub_connected_rx) = mpsc::channel();
+    let (got_event_tx, got_event_rx) = mpsc::channel();
+    let sub_thread = thread::spawn(move || {
+        let mut sub = OutputSubscriber::connect_in_dir(&sub_dir).expect("connect events.sock");
+        sub.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        sub_connected_tx.send(()).expect("signal connected");
+
+        let mut saw_event = false;
+        while let Some(_event) = sub.next_event().expect("read output event") {
+            if !saw_event {
+                saw_event = true;
+                let _ = got_event_tx.send(());
+            }
+        }
+        saw_event
+    });
+
+    let client_dir = dir.path().to_path_buf();
+    let config_path = dir.config_path();
+    let client_thread = thread::spawn(move || {
+        sub_connected_rx.recv().expect("wait subscriber connect");
+
+        let mut client = InputClient::with_socket_dir(&client_dir, ProtocolKind::Ibus);
+        assert!(client.connect().is_ok());
+        assert!(client.focus_in());
+
+        // Exercise typing on the single-threaded runtime until the subscriber observes
+        // at least one broadcast, then verify hot-reload and clean IPC shutdown.
+        let r1 = client.key_event(KEY_R, b'r' as u32, Modifiers::empty(), true);
+        assert_eq!(r1.preedit.as_deref(), Some("ㄱ"));
+        let r2 = client.key_event(KEY_K, b'k' as u32, Modifiers::empty(), true);
+        assert_eq!(r2.preedit.as_deref(), Some("가"));
+        assert_eq!(client.reset(), KeyResponse::flush_and_bypass("가".into()));
+
+        fs::write(
+            &config_path,
+            "layout = \"sebeolsik_390\"\ninitial_mode = \"hangul\"\nflexible_compose_order = true\n",
+        )
+        .expect("update config.toml");
+        let reloaded = reload_config(&client_dir).expect("reload config");
+        assert_eq!(reloaded.layout, "sebeolsik_390");
+
+        let r3 = client.key_event(KEY_F, 0, Modifiers::empty(), true);
+        assert_eq!(r3.preedit.as_deref(), Some("ㅏ"));
+        let r4 = client.key_event(KEY_K, 0, Modifiers::empty(), true);
+        assert_eq!(r4.preedit.as_deref(), Some("가"));
+        assert_eq!(client.reset(), KeyResponse::flush_and_bypass("가".into()));
+
+        assert!(
+            got_event_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "events.sock subscriber should receive broadcasts while typing"
+        );
+        request_shutdown(&client_dir).expect("request shutdown");
+    });
+
+    running.wait_shutdown().await;
+    running.shutdown().await;
+
+    client_thread.join().expect("client thread finished cleanly");
+    assert!(
+        sub_thread.join().expect("subscriber thread finished cleanly"),
+        "subscriber must have received at least one event before EOF"
+    );
 }
