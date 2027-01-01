@@ -872,4 +872,7 @@ def run_app(argv: list[str], script_path: Optional[Path] = None) -> int:
         socket_dir=socket_dir,
         script_path=script_path,
     )
-    return int(app.run([argv[0], *gtk_args]))
+    try:
+        return int(app.run([argv[0], *gtk_args]))
+    except KeyboardInterrupt:
+        return 130
