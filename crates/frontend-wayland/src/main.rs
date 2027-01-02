@@ -38,7 +38,7 @@ use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::{
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
-use crate::log::{log_error, log_info, log_warn};
+use crate::log::{log_debug, log_error, log_info, log_warn};
 use crate::repeat::{plan_key_repeat, RepeatAction, RepeatController, RepeatTick};
 use crate::v1::V1State;
 use crate::v2::V2State;
@@ -237,6 +237,18 @@ impl AppState {
             // never on normal modifier-only bypasses (e.g. Shift for ㄲ).
             (resp, !self.client.is_connected())
         });
+
+        if !sensitive {
+            log_debug!(
+                "key: kc={} raw_state={} mods={:?} handled={} commit={} preedit={}",
+                wayland_keycode,
+                raw_state,
+                translated.modifiers,
+                resp.handled,
+                resp.commit.is_some(),
+                resp.preedit.is_some(),
+            );
+        }
 
         match self.backend {
             ActiveBackend::V1(ref mut v1) => {

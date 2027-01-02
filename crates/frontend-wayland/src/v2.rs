@@ -132,9 +132,14 @@ impl PendingState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum V2PreeditOp {
-    /// Do not stage `set_preedit_string`.
+    /// Do not stage `set_preedit_string` (either unchanged or clearing via double-buffered reset).
     None,
-    /// Stage empty preedit with initial `(0, 0)` cursor offsets (never `(-1, -1)`).
+    /// Clear client preedit by omitting `set_preedit_string` before `commit(serial)`.
+    ///
+    /// Per `zwp_input_method_v2`, `set_preedit_string`'s `text` argument is non-nullable,
+    /// so passing `""` delivers a non-NULL empty string to GTK4 `gtkimcontextwayland.c`,
+    /// which checks `!current_preedit.text` (`NULL`) before emitting `"preedit-end"`.
+    /// Omitting `set_preedit_string` resets pending preedit to `NULL` on `commit(serial)`.
     Clear,
     /// Stage non-empty preedit with caret at the end `(byte_len, byte_len)`.
     Set(String),
@@ -460,7 +465,8 @@ impl V2State {
                 let _ = client.reset();
                 self.last_preedit.clear();
                 if had_visible {
-                    self.im.set_preedit_string(String::new(), 0, 0);
+                    // Omit `set_preedit_string` so pending preedit resets to NULL on commit,
+                    // ensuring GTK4 emits `"preedit-end"`.
                     self.im.commit(self.serial);
                 }
             }
@@ -545,10 +551,10 @@ impl V2State {
                 let byte_len = text.len() as i32;
                 self.im.set_preedit_string(text, byte_len, byte_len);
             }
-            V2PreeditOp::Clear => {
-                self.im.set_preedit_string(String::new(), 0, 0);
+            V2PreeditOp::Clear | V2PreeditOp::None => {
+                // Omit `set_preedit_string` on Clear so wlroots delivers NULL preedit
+                // on `commit(serial)` (required for GTK4 `preedit-end` / selection replace).
             }
-            V2PreeditOp::None => {}
         }
 
         self.im.commit(self.serial);
@@ -581,7 +587,7 @@ impl V2State {
         if self.last_preedit.is_empty() {
             return;
         }
-        self.im.set_preedit_string(String::new(), 0, 0);
+        // Omit `set_preedit_string` so pending preedit resets to NULL on commit.
         self.im.commit(self.serial);
         self.last_preedit.clear();
     }
