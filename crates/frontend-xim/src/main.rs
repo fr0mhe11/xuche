@@ -1,4 +1,4 @@
-//! `my-ime-xim`: Pure synchronous Thin-Client XIM 1.0 server using `x11rb` + `client-sdk`.
+//! `xuche-xim`: Pure synchronous Thin-Client XIM 1.0 server using `x11rb` + `client-sdk`.
 
 mod handler;
 mod keymap;
@@ -21,10 +21,10 @@ use crate::keymap::X11Keymap;
 use crate::log::{log_error, log_info, log_warn};
 use crate::transport::{EventOutcome, XimTransport};
 
-const DEFAULT_XIM_NAME: &str = "my-ime";
-const ENV_XIM_NAME: &str = "MY_IME_XIM_NAME";
-const ENV_XIM_SYNC: &str = "MY_IME_XIM_SYNC";
-const ENV_XIM_RECONNECT: &str = "MY_IME_XIM_RECONNECT";
+const DEFAULT_XIM_NAME: &str = "xuche";
+const ENV_XIM_NAME: &str = "XUCHE_XIM_NAME";
+const ENV_XIM_SYNC: &str = "XUCHE_XIM_SYNC";
+const ENV_XIM_RECONNECT: &str = "XUCHE_XIM_RECONNECT";
 
 const RECONNECT_INITIAL_MS: libc::c_int = 250;
 const RECONNECT_MAX_MS: libc::c_int = 2000;
@@ -79,7 +79,7 @@ fn resolve_env_bool(var: &str, default: bool) -> bool {
     }
 }
 
-/// Signal-interruptible wait used only during optional `MY_IME_XIM_RECONNECT=1` backoff.
+/// Signal-interruptible wait used only during optional `XUCHE_XIM_RECONNECT=1` backoff.
 fn wait_interruptible(ms: libc::c_int) {
     // SAFETY: `poll(NULL, 0, ms)` is POSIX-defined to sleep for `ms` milliseconds
     // while waking immediately with `EINTR` on `SIGINT`/`SIGTERM`.
@@ -120,7 +120,7 @@ fn run_session(im_name: &str, sync_enabled: bool) -> SessionExit {
     };
 
     let mut handler = XimHandler::new(keymap, sync_enabled);
-    log_info!("my-ime-xim ready (XMODIFIERS=@im={im_name}, sync={sync_enabled})");
+    log_info!("xuche-xim ready (XMODIFIERS=@im={im_name}, sync={sync_enabled})");
 
     let mut exit = SessionExit::Clean;
 
@@ -206,7 +206,7 @@ fn run_session(im_name: &str, sync_enabled: bool) -> SessionExit {
 }
 
 fn main() -> ExitCode {
-    log_info!("my-ime-xim starting");
+    log_info!("xuche-xim starting");
 
     if let Err(err) = install_signal_handlers() {
         log_error!("failed to install SIGINT/SIGTERM handlers: {err}");
@@ -221,7 +221,7 @@ fn main() -> ExitCode {
     loop {
         match run_session(&im_name, sync_enabled) {
             SessionExit::Clean => {
-                log_info!("my-ime-xim shutting down cleanly");
+                log_info!("xuche-xim shutting down cleanly");
                 return ExitCode::SUCCESS;
             }
             SessionExit::Failed => {
@@ -229,7 +229,7 @@ fn main() -> ExitCode {
             }
             SessionExit::Disconnected => {
                 if !reconnect || shutdown_requested() {
-                    log_info!("my-ime-xim exiting after X11 disconnect");
+                    log_info!("xuche-xim exiting after X11 disconnect");
                     return ExitCode::SUCCESS;
                 }
                 log_info!("reconnecting to X11 display in {backoff_ms}ms...");

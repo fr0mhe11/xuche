@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=My IME Settings
+Name=Xuche Settings
 GenericName=Korean Input Method Settings
-Comment=Configure Hangul layout, toggle keys, and daemon status for my-ime
-Exec=my-ime-settings
+Comment=Configure Hangul layout, toggle keys, and daemon status for xuche
+Exec=xuche-settings
 Icon=preferences-desktop-keyboard
 Terminal=false
 Categories=Settings;DesktopSettings;GTK;
 Keywords=IME;Hangul;Korean;Input;Keyboard;Dubeolsik;Sebeolsik;
 StartupNotify=true
-StartupWMClass=org.my_ime.Settings
+StartupWMClass=org.xuche.Settings

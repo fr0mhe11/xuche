@@ -10,7 +10,7 @@ pub const IBUS_SHIFT_MASK: u32 = 1 << 0;
 pub const IBUS_LOCK_MASK: u32 = 1 << 1;
 pub const IBUS_CONTROL_MASK: u32 = 1 << 2;
 pub const IBUS_MOD1_MASK: u32 = 1 << 3; // Alt
-// `1 << 4` is Mod2 (NumLock) and must never be treated as a shortcut modifier.
+                                        // `1 << 4` is Mod2 (NumLock) and must never be treated as a shortcut modifier.
 pub const IBUS_MOD3_MASK: u32 = 1 << 5; // Level5 (ISO_Level5_Shift)
 pub const IBUS_MOD4_MASK: u32 = 1 << 6; // Super on X11/GDK
 pub const IBUS_MOD5_MASK: u32 = 1 << 7; // AltGr (ISO_Level3_Shift)
@@ -573,7 +573,10 @@ mod tests {
         assert_eq!(plan_signals(&clear, None), (Vec::new(), None));
 
         // Pure bypass: no signals, preserves last_preedit.
-        assert_eq!(plan_signals(&KeyResponse::bypass(), None), (Vec::new(), None));
+        assert_eq!(
+            plan_signals(&KeyResponse::bypass(), None),
+            (Vec::new(), None)
+        );
         assert_eq!(
             plan_signals(&KeyResponse::bypass(), Some("가")),
             (Vec::new(), Some("가".into()))
@@ -692,8 +695,7 @@ mod tests {
         ];
 
         // GTK4 / ClientCommitPreedit=true uses `'m'` with "cursor,visible,mode".
-        let with_mode =
-            encode_post_process_events(&flush_signals, true).expect("encode with mode");
+        let with_mode = encode_post_process_events(&flush_signals, true).expect("encode with mode");
         assert_eq!(with_mode.len(), 4);
         assert_eq!(with_mode[0].0, b'c');
         assert_eq!(extract_ibus_text_str(&with_mode[0].1), "ㅇ");

@@ -1,4 +1,4 @@
-//! TOML configuration schema, defaults, and keybinding matcher for `my-ime`.
+//! TOML configuration schema, defaults, and keybinding matcher for `xuche`.
 
 use std::fmt;
 use std::fs;
@@ -260,7 +260,7 @@ impl<'de> Deserialize<'de> for KeyBinding {
     }
 }
 
-/// Top-level `my-ime` configuration loaded from TOML.
+/// Top-level `xuche` configuration loaded from TOML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -404,7 +404,7 @@ toggle_keys = ["Hangul", "Ctrl+Space", "0xffea"]
 
     #[test]
     fn load_or_default_missing_file_returns_default() {
-        let cfg = Config::load_or_default("/tmp/my-ime-nonexistent-config-test-file.toml")
+        let cfg = Config::load_or_default("/tmp/xuche-nonexistent-config-test-file.toml")
             .expect("missing file should fall back to default");
         assert_eq!(cfg, Config::default());
     }

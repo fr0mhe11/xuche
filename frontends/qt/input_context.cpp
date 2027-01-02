@@ -29,25 +29,25 @@ uint32_t normalizeScanCode(quint32 nativeScanCode) {
 uint32_t mapModifiers(Qt::KeyboardModifiers qtMods, quint32 nativeMods, bool level5Held) {
     uint32_t mods = 0u;
     if (qtMods.testFlag(Qt::ShiftModifier)) {
-        mods |= MY_IME_MOD_SHIFT;
+        mods |= XUCHE_MOD_SHIFT;
     }
     if (qtMods.testFlag(Qt::ControlModifier)) {
-        mods |= MY_IME_MOD_CTRL;
+        mods |= XUCHE_MOD_CTRL;
     }
     if (qtMods.testFlag(Qt::AltModifier)) {
-        mods |= MY_IME_MOD_ALT;
+        mods |= XUCHE_MOD_ALT;
     }
     if (qtMods.testFlag(Qt::MetaModifier)) {
-        mods |= MY_IME_MOD_SUPER;
+        mods |= XUCHE_MOD_SUPER;
     }
     if ((nativeMods & kNativeCapsLockMask) != 0u) {
-        mods |= MY_IME_MOD_CAPS_LOCK;
+        mods |= XUCHE_MOD_CAPS_LOCK;
     }
     if (qtMods.testFlag(Qt::GroupSwitchModifier) || (nativeMods & kNativeMod5Mask) != 0u) {
-        mods |= MY_IME_MOD_ALT_GR;
+        mods |= XUCHE_MOD_ALT_GR;
     }
     if (level5Held) {
-        mods |= MY_IME_MOD_LEVEL5;
+        mods |= XUCHE_MOD_LEVEL5;
     }
     return mods;
 }
@@ -130,28 +130,28 @@ bool objectAcceptsInputMethod(QObject *target, bool cachedAccepted) {
 
 } // namespace
 
-MyImeInputContext::MyImeInputContext()
-    : client_(my_ime_client_new(MY_IME_PROTOCOL_QT)) {}
+XucheInputContext::XucheInputContext()
+    : client_(xuche_client_new(XUCHE_PROTOCOL_QT)) {}
 
-MyImeInputContext::~MyImeInputContext() {
-    my_ime_client_free(client_);
+XucheInputContext::~XucheInputContext() {
+    xuche_client_free(client_);
     client_ = nullptr;
 }
 
-bool MyImeInputContext::isValid() const {
+bool XucheInputContext::isValid() const {
     return client_ != nullptr;
 }
 
-bool MyImeInputContext::applyResponse(QObject *target, MyImeKeyResponse &resp) {
+bool XucheInputContext::applyResponse(QObject *target, XucheKeyResponse &resp) {
     const bool handled = resp.handled;
     const bool hasCommit = (resp.commit != nullptr);
     const bool hasPreedit = (resp.preedit != nullptr);
 
     if (!hasCommit && !hasPreedit) {
-        my_ime_key_response_free(&resp);
+        xuche_key_response_free(&resp);
         // Clear stale preedit ONLY on actual daemon disconnect (Fail-Open),
         // never on normal modifier-only bypasses (e.g. Shift for ㄲ).
-        if (!current_preedit_.isEmpty() && !my_ime_client_is_connected(client_)) {
+        if (!current_preedit_.isEmpty() && !xuche_client_is_connected(client_)) {
             current_preedit_.clear();
             if (target != nullptr) {
                 QInputMethodEvent clearEvent;
@@ -200,11 +200,11 @@ bool MyImeInputContext::applyResponse(QObject *target, MyImeKeyResponse &resp) {
         }
     }
 
-    my_ime_key_response_free(&resp);
+    xuche_key_response_free(&resp);
     return handled;
 }
 
-void MyImeInputContext::reset() {
+void XucheInputContext::reset() {
     level5_held_ = false;
     if (client_ == nullptr) {
         return;
@@ -213,15 +213,15 @@ void MyImeInputContext::reset() {
     if (target == nullptr) {
         target = QGuiApplication::focusObject();
     }
-    MyImeKeyResponse resp = my_ime_client_reset(client_);
+    XucheKeyResponse resp = xuche_client_reset(client_);
     (void)applyResponse(target, resp);
 }
 
-void MyImeInputContext::commit() {
+void XucheInputContext::commit() {
     reset();
 }
 
-void MyImeInputContext::update(Qt::InputMethodQueries queries) {
+void XucheInputContext::update(Qt::InputMethodQueries queries) {
     if (client_ == nullptr) {
         return;
     }
@@ -248,7 +248,7 @@ void MyImeInputContext::update(Qt::InputMethodQueries queries) {
     QCoreApplication::sendEvent(target, &query);
     const QRect rect = query.value(Qt::ImCursorRectangle).toRect();
     if (rect.isValid()) {
-        my_ime_client_set_cursor_rect(
+        xuche_client_set_cursor_rect(
             client_,
             static_cast<int32_t>(rect.x()),
             static_cast<int32_t>(rect.y()),
@@ -258,7 +258,7 @@ void MyImeInputContext::update(Qt::InputMethodQueries queries) {
     }
 }
 
-bool MyImeInputContext::filterEvent(const QEvent *event) {
+bool XucheInputContext::filterEvent(const QEvent *event) {
     if (event == nullptr || client_ == nullptr) {
         return false;
     }
@@ -314,12 +314,12 @@ bool MyImeInputContext::filterEvent(const QEvent *event) {
     const uint32_t modifiers =
         mapModifiers(keyEvent->modifiers(), keyEvent->nativeModifiers(), level5_held_);
 
-    MyImeKeyResponse resp =
-        my_ime_client_key_event(client_, keycode, keysym, modifiers, pressed);
+    XucheKeyResponse resp =
+        xuche_client_key_event(client_, keycode, keysym, modifiers, pressed);
     return applyResponse(targetGuard.data(), resp);
 }
 
-void MyImeInputContext::setFocusObject(QObject *object) {
+void XucheInputContext::setFocusObject(QObject *object) {
     const bool accepts =
         (object != nullptr) && objectAcceptsInputMethod(object, inputMethodAccepted());
     QObject *nextTarget = accepts ? object : nullptr;
@@ -334,13 +334,13 @@ void MyImeInputContext::setFocusObject(QObject *object) {
     level5_held_ = false;
 
     if (has_focus_object_ && client_ != nullptr) {
-        MyImeKeyResponse resp = my_ime_client_focus_out(client_);
+        XucheKeyResponse resp = xuche_client_focus_out(client_);
         if (!focus_object_.isNull()) {
             (void)applyResponse(focus_object_.data(), resp);
         } else {
             // Previous widget was destroyed before setFocusObject(); still drop
             // daemon preedit so it cannot leak into the next focused widget.
-            my_ime_key_response_free(&resp);
+            xuche_key_response_free(&resp);
             current_preedit_.clear();
         }
         has_focus_object_ = false;
@@ -352,6 +352,6 @@ void MyImeInputContext::setFocusObject(QObject *object) {
 
     if (!focus_object_.isNull() && client_ != nullptr) {
         has_focus_object_ = true;
-        my_ime_client_focus_in(client_);
+        xuche_client_focus_in(client_);
     }
 }

@@ -899,7 +899,9 @@ mod tests {
 
             fn peer_credentials<'life0, 'async_trait>(
                 &'life0 mut self,
-            ) -> Pin<Box<dyn Future<Output = io::Result<ConnectionCredentials>> + Send + 'async_trait>>
+            ) -> Pin<
+                Box<dyn Future<Output = io::Result<ConnectionCredentials>> + Send + 'async_trait>,
+            >
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -968,7 +970,7 @@ mod tests {
             async fn start(name: &str, cfg: Config) -> Self {
                 let id = DBUS_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
                 let dir = std::env::temp_dir().join(format!(
-                    "my-ime-ibus-dbus-{name}-{}-{id}",
+                    "xuche-ibus-dbus-{name}-{}-{id}",
                     std::process::id()
                 ));
                 let _ = std::fs::remove_dir_all(&dir);
@@ -999,11 +1001,8 @@ mod tests {
                 let (signals_tx, signals_rx) = mpsc::unbounded_channel();
 
                 let path = OwnedObjectPath::try_from(ENGINE_PATH).expect("valid object path");
-                let state = SharedEngineState::new_with_socket_dir(
-                    path.clone(),
-                    WriteBatcher::new(),
-                    &dir,
-                );
+                let state =
+                    SharedEngineState::new_with_socket_dir(path.clone(), WriteBatcher::new(), &dir);
                 let engine = IBusEngine::new(state.clone());
                 let service = IBusEngineService::new(state);
                 let guid = Guid::from_static_str("0123456789abcdef0123456789abcdef")
@@ -1125,7 +1124,10 @@ mod tests {
             let mut h = DbusHarness::start("390-uk", cfg).await;
 
             h.call_void("Enable").await;
-            assert_eq!(h.take_signals(), vec![CapturedSignal::RequireSurroundingText]);
+            assert_eq!(
+                h.take_signals(),
+                vec![CapturedSignal::RequireSurroundingText]
+            );
             h.call_void("FocusIn").await;
 
             // `k` (ㄱ) -> UpdatePreeditText("ㄱ", cursor=1, visible=true, mode=COMMIT)
@@ -1281,7 +1283,10 @@ mod tests {
             );
 
             // Forwarded BackSpace re-entering ProcessKeyEvent with IBUS_FORWARD_MASK bypasses.
-            assert!(!h.process_key(0xff08, KEY_BACKSPACE, IBUS_FORWARD_MASK).await);
+            assert!(
+                !h.process_key(0xff08, KEY_BACKSPACE, IBUS_FORWARD_MASK)
+                    .await
+            );
             assert!(h.take_signals().is_empty());
 
             h.shutdown().await;

@@ -1,8 +1,8 @@
-//! `my-ime-ibus-engine`: Official IBus Engine plugin for GNOME's native `ibus-daemon`.
+//! `xuche-ibus-engine`: Official IBus Engine plugin for GNOME's native `ibus-daemon`.
 //!
 //! Modes:
 //! - `--ibus`: launched by `ibus-daemon`; registers `/org/freedesktop/IBus/Factory` and
-//!   requests `org.freedesktop.IBus.MyIme` on the private IBus bus.
+//!   requests `org.freedesktop.IBus.Xuche` on the private IBus bus.
 //! - standalone (no `--ibus`): local dev testing; registers Factory and calls
 //!   `org.freedesktop.IBus.RegisterComponent(IBusComponent)` on `/org/freedesktop/IBus`.
 
@@ -50,13 +50,13 @@ fn standalone_exec_command() -> String {
         .ok()
         .and_then(|p| p.into_os_string().into_string().ok())
         .map(|exe| format!("{exe} --ibus"))
-        .unwrap_or_else(|| "my-ime-ibus-engine --ibus".to_string())
+        .unwrap_or_else(|| "xuche-ibus-engine --ibus".to_string())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mode = parse_run_mode(env::args());
-    log_info!("my-ime-ibus-engine starting (mode={mode:?})");
+    log_info!("xuche-ibus-engine starting (mode={mode:?})");
 
     let (conn, batcher, addr) = match connect_ibus_daemon().await {
         Ok(res) => res,
@@ -128,9 +128,9 @@ async fn main() -> ExitCode {
         }
     }
 
-    log_info!("my-ime-ibus-engine ready on {FACTORY_OBJECT_PATH}");
+    log_info!("xuche-ibus-engine ready on {FACTORY_OBJECT_PATH}");
     wait_for_shutdown(&shutdown).await;
-    log_info!("my-ime-ibus-engine shutting down");
+    log_info!("xuche-ibus-engine shutting down");
     ExitCode::SUCCESS
 }
 
@@ -159,9 +159,9 @@ mod tests {
 
     #[test]
     fn parse_run_mode_detects_ibus_flag() {
-        assert_eq!(parse_run_mode(["my-ime-ibus-engine"]), RunMode::Standalone);
+        assert_eq!(parse_run_mode(["xuche-ibus-engine"]), RunMode::Standalone);
         assert_eq!(
-            parse_run_mode(["my-ime-ibus-engine", "--ibus"]),
+            parse_run_mode(["xuche-ibus-engine", "--ibus"]),
             RunMode::IbusDaemon
         );
     }

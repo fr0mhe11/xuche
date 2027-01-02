@@ -1,6 +1,6 @@
 //! Automated E2E tests for physical evdev keycode layouts (`dubeolsik`,
 //! `sebeolsik_390`, `sebeolsik_final`) and `flexible_compose_order` across the
-//! full `config.toml -> my-ime-daemon (Unix sockets) -> InputClient / OutputSubscriber`
+//! full `config.toml -> xuche-daemon (Unix sockets) -> InputClient / OutputSubscriber`
 //! IPC pipeline.
 
 use std::fs;
@@ -24,7 +24,7 @@ impl TempTestDir {
     fn new(name: &str) -> Self {
         let id = LAYOUT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "my-ime-layout-e2e-{name}-{}-{id}",
+            "xuche-layout-e2e-{name}-{}-{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);

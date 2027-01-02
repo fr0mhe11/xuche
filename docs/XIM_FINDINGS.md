@@ -1,14 +1,14 @@
 # X11 / XWayland XIM Engineering Findings (`frontend-xim` / `libX11` / Flatpak Steam)
 
-> Empirical investigation & wire-level verification of `frontend-xim` (`my-ime-xim`, `XMODIFIERS=@im=my-ime`, `sync=true`) on X11 (LXQt / Openbox) and XWayland against Flatpak Steam (`com.valvesoftware.Steam` / `steamrt3c`), compared with `fcitx5` (`xcb-imdkit`) and `kime` (`reference/kime/src/frontends/xim`).
+> Empirical investigation & wire-level verification of `frontend-xim` (`xuche-xim`, `XMODIFIERS=@im=xuche`, `sync=true`) on X11 (LXQt / Openbox) and XWayland against Flatpak Steam (`com.valvesoftware.Steam` / `steamrt3c`), compared with `fcitx5` (`xcb-imdkit`) and `kime` (`reference/kime/src/frontends/xim`).
 
 ---
 
 ## 1. Executive Summary
 
-| Symptom | Affected Upstream IMEs | Root Cause | Verdict / Status in `my-ime` |
+| Symptom | Affected Upstream IMEs | Root Cause | Verdict / Status in `xuche` |
 |---|---|---|---|
-| **Rapid typing in Flatpak Steam leaks occasional raw ASCII letters** (e.g. `가나` → `kㄱ나` / `k간`, `ㅁㄴㅇ` → `ㅁdㄴ` / `ㅁsㅇ`) | `my-ime-xim`, `fcitx5` (live-confirmed identical leaks: `k간`, `kㄱ나`, `sadsadsadds`), `kime-xim` | **Client-side `libX11 < 1.8.8` single-boolean `MARK_FABLICATED(ic)` race** inside SteamRT's bundled `libX11.so.6.4.0` (lacks the upstream `libX11 1.8.8` `fabricated_serial` patch in `imDefLkup.c`). A real `KeyPress` arriving within ~0–1ms of an `XPutBackEvent` steals `IS_FABLICATED(ic)` and bypasses XIM as raw ASCII. | **Expected XIM / client-runtime limitation**, not a `frontend-xim` bug. Live capture confirmed **0 `WARN`/`ERROR`**, **0 preedit state anomalies** across 148 commits, and **209/209 `SyncReply`** completions in 0–3ms. |
+| **Rapid typing in Flatpak Steam leaks occasional raw ASCII letters** (e.g. `가나` → `kㄱ나` / `k간`, `ㅁㄴㅇ` → `ㅁdㄴ` / `ㅁsㅇ`) | `xuche-xim`, `fcitx5` (live-confirmed identical leaks: `k간`, `kㄱ나`, `sadsadsadds`), `kime-xim` | **Client-side `libX11 < 1.8.8` single-boolean `MARK_FABLICATED(ic)` race** inside SteamRT's bundled `libX11.so.6.4.0` (lacks the upstream `libX11 1.8.8` `fabricated_serial` patch in `imDefLkup.c`). A real `KeyPress` arriving within ~0–1ms of an `XPutBackEvent` steals `IS_FABLICATED(ic)` and bypasses XIM as raw ASCII. | **Expected XIM / client-runtime limitation**, not a `frontend-xim` bug. Live capture confirmed **0 `WARN`/`ERROR`**, **0 preedit state anomalies** across 148 commits, and **209/209 `SyncReply`** completions in 0–3ms. |
 
 ---
 
@@ -23,29 +23,29 @@ Direct inspection of shared libraries on the test host confirmed why Flatpak Ste
 
 ---
 
-## 3. Wire-Level Root Cause (1:1 `MY_IME_DEBUG=1` Trace Correlation)
+## 3. Wire-Level Root Cause (1:1 `XUCHE_DEBUG=1` Trace Correlation)
 
-In live Flatpak Steam captures (`MY_IME_DEBUG=1`), **every single leaked English character** (`k`, `d`, `s`, `s`, `s`) correlated 1:1 to the millisecond with one of two `MARK_FABLICATED(ic)` race patterns:
+In live Flatpak Steam captures (`XUCHE_DEBUG=1`), **every single leaked English character** (`k`, `d`, `s`, `s`, `s`) correlated 1:1 to the millisecond with one of two `MARK_FABLICATED(ic)` race patterns:
 
 ### Pattern A: Async `KeyRelease` Forward Bounce (`가나` → `kㄱ나` / `간`, `ㅁㄴㅇ` → `ㅁdㄴ`)
-1. `my-ime-xim` filters `KeyPressMask | KeyReleaseMask` and forwards unhandled `KeyRelease` back asynchronously (`ForwardEvent(type=3, flag=0x0)`).
+1. `xuche-xim` filters `KeyPressMask | KeyReleaseMask` and forwards unhandled `KeyRelease` back asynchronously (`ForwardEvent(type=3, flag=0x0)`).
 2. `libX11` (`_XimForwardEventRecv`) sets `MARK_FABLICATED(ic)` and calls `XPutBackEvent(dpy, &release_ev)`.
 3. When the user presses the next key (e.g. `k` or `d`) within ~0–1ms:
    - The real `KeyPress(k)` enters `XFilterEvent` first, sees `IS_FABLICATED(ic) == true`, clears the boolean flag, and **bypasses XIM directly into Steam as raw ASCII `'k'`** (before the active Hangul preedit `ㄱ` commits → `kㄱ나`).
-   - The re-injected `KeyRelease(r)` then enters `XFilterEvent` with `IS_FABLICATED(ic) == false` and **bounces back to `my-ime-xim` a second time** at the same timestamp, followed ~50–70ms later by an unmatched `KeyRelease(k)`.
+   - The re-injected `KeyRelease(r)` then enters `XFilterEvent` with `IS_FABLICATED(ic) == false` and **bounces back to `xuche-xim` a second time** at the same timestamp, followed ~50–70ms later by an unmatched `KeyRelease(k)`.
 
 ### Pattern B: `Commit(sync=true)` + `detail=0` Placeholder Bounce (`ㅁㄴㅇ` → `ㅁsㅇ`)
-1. On syllable commit, `my-ime-xim` sends `XIM_COMMIT(sync=true)` (matching `fcitx5` synchronous commit ordering).
+1. On syllable commit, `xuche-xim` sends `XIM_COMMIT(sync=true)` (matching `fcitx5` synchronous commit ordering).
 2. `libX11` (`_XimCommitRecv`) sets `MARK_FABLICATED(ic)` and calls `XPutBackEvent(dpy, KeyPress{detail=0})` so the client retrieves the committed UTF-8 text via `Xutf8LookupString`.
 3. Because `synchronous_event_mask = 0`, if the next real `KeyPress(s)` enters `XFilterEvent` within ~1ms before `detail=0` is dequeued:
    - `KeyPress(s)` consumes `IS_FABLICATED(ic)` and **bypasses XIM directly into Steam as raw ASCII `'s'`**.
-   - The synthetic `KeyPress(detail=0)` then enters `XFilterEvent` with `IS_FABLICATED(ic) == false` and **bounces back to `my-ime-xim`**, where `is_synthetic_xim_placeholder()` bypasses it cleanly without flushing active composition, followed ~30–50ms later by an unmatched `KeyRelease(s)`.
+   - The synthetic `KeyPress(detail=0)` then enters `XFilterEvent` with `IS_FABLICATED(ic) == false` and **bounces back to `xuche-xim`**, where `is_synthetic_xim_placeholder()` bypasses it cleanly without flushing active composition, followed ~30–50ms later by an unmatched `KeyRelease(s)`.
 
 ---
 
-## 4. Comparison: `my-ime-xim` vs `fcitx5` vs `kime-xim`
+## 4. Comparison: `xuche-xim` vs `fcitx5` vs `kime-xim`
 
-| Dimension | `my-ime-xim` (`crates/frontend-xim`) | `fcitx5` (`xcb-imdkit`) | `kime-xim` (`reference/kime/src/frontends/xim`) |
+| Dimension | `xuche-xim` (`crates/frontend-xim`) | `fcitx5` (`xcb-imdkit`) | `kime-xim` (`reference/kime/src/frontends/xim`) |
 |---|---|---|---|
 | `filter_events` | `KeyPressMask \| KeyReleaseMask` (`3`) (`handler.rs`) | `KeyPressMask \| KeyReleaseMask` (`3`) | `EVENT_MASK = 3` (`handler.rs:239`), ignores `KeyRelease` and bounces it back (`handler.rs:353-355`) |
 | `synchronous_event_mask` (client→server) | `0` (`handler.rs:354`, avoids client `XFilterEvent` deadlocks) | `0` (avoids client deadlocks) | `0` (`handler.rs:328`) |
@@ -57,17 +57,17 @@ In live Flatpak Steam captures (`MY_IME_DEBUG=1`), **every single leaked English
 
 ## 5. Engineering Guardrails & Mitigation Notes
 
-- **Do NOT set `synchronous_event_mask = KeyPressMask` globally without broad legacy-client testing:** `fcitx5`, `kime`, and `my-ime-xim` intentionally keep client→server forwarding asynchronous (`synchronous_event_mask = 0`) because buggy X11 clients deadlock inside `XFilterEvent` when client-side sync is armed alongside server-driven `XIM_COMMIT(sync=true)` barriers.
+- **Do NOT set `synchronous_event_mask = KeyPressMask` globally without broad legacy-client testing:** `fcitx5`, `kime`, and `xuche-xim` intentionally keep client→server forwarding asynchronous (`synchronous_event_mask = 0`) because buggy X11 clients deadlock inside `XFilterEvent` when client-side sync is armed alongside server-driven `XIM_COMMIT(sync=true)` barriers.
 - **Do NOT remove `is_synthetic_xim_placeholder` (`detail == 0`) bypass in `crates/frontend-xim/src/handler.rs`:** When Pattern B occurs on `libX11 < 1.8.8`, forwarding `detail == 0` to `daemon` would corrupt/flush active Hangul composition.
 - **Optional future mitigation (partial):** Making `KeyReleaseMask` opt-in (only included in `filter_events` when a release-triggered hotkey such as `toggle_modifier_on_release` is enabled) would eliminate Pattern A (`KeyRelease` bounces) on `libX11 < 1.8.8`, roughly halving the leak window in SteamRT—though Pattern B (`XIM_COMMIT` `detail=0`) remains inherent until SteamRT ships `libX11 >= 1.8.8` or uses native GTK/IBus IM modules.
 
-### Live Verification Recipe (`MY_IME_DEBUG=1`)
+### Live Verification Recipe (`XUCHE_DEBUG=1`)
 ```bash
 # Run release XIM frontend with wire-level debug trace
-MY_IME_DEBUG=1 MY_IME_LOG=/tmp/my-ime-xim-debug.log \
-  ./target/release/my-ime-xim
+XUCHE_DEBUG=1 XUCHE_LOG=/tmp/xuche-xim-debug.log \
+  ./target/release/xuche-xim
 
-# Launch Flatpak Steam (uses XIM via XMODIFIERS=@im=my-ime)
+# Launch Flatpak Steam (uses XIM via XMODIFIERS=@im=xuche)
 flatpak run com.valvesoftware.Steam
 ```
 What healthy traces look like:

@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Isolated local test helper for the Qt6 my-ime QPlatformInputContext plugin.
+# Isolated local test helper for the Qt6 xuche QPlatformInputContext plugin.
 # Never modifies /usr, /etc, or user desktop configuration.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="${SCRIPT_DIR}/build"
-PLUGIN_SO="${PLUGIN_ROOT}/platforminputcontexts/libmyimeplatforminputcontextplugin.so"
+PLUGIN_SO="${PLUGIN_ROOT}/platforminputcontexts/libxucheplatforminputcontextplugin.so"
 
 usage() {
     cat <<EOF
 Usage:
-  $0 <qt6-command...>   Run a Qt6 app (e.g. kwrite) with isolated QT_PLUGIN_PATH & QT_IM_MODULE=my-ime
+  $0 <qt6-command...>   Run a Qt6 app (e.g. kwrite) with isolated QT_PLUGIN_PATH & QT_IM_MODULE=xuche
   $0                    Print manual test command
 
 Prerequisites:
-  1. Start daemon: ./target/release/my-ime-daemon
+  1. Start daemon: ./target/release/xuche-daemon
   2. Build FFI:    cargo build --release -p client-sdk-ffi
   3. Build Qt6:    cmake -S frontends/qt -B frontends/qt/build && cmake --build frontends/qt/build
 EOF
@@ -34,13 +34,13 @@ fi
 if [ $# -eq 0 ]; then
     echo "Qt6 plugin ready: ${PLUGIN_SO}"
     echo "Run Qt6 app:"
-    echo "  QT_PLUGIN_PATH=${PLUGIN_ROOT}\${QT_PLUGIN_PATH:+:\$QT_PLUGIN_PATH} QT_IM_MODULE=my-ime QT_IM_MODULES=my-ime kwrite"
+    echo "  QT_PLUGIN_PATH=${PLUGIN_ROOT}\${QT_PLUGIN_PATH:+:\$QT_PLUGIN_PATH} QT_IM_MODULE=xuche QT_IM_MODULES=xuche kwrite"
     exit 0
 fi
 
 COMBINED_PLUGIN_PATH="${PLUGIN_ROOT}${QT_PLUGIN_PATH:+:${QT_PLUGIN_PATH}}"
 exec env \
     QT_PLUGIN_PATH="${COMBINED_PLUGIN_PATH}" \
-    QT_IM_MODULE=my-ime \
-    QT_IM_MODULES=my-ime \
+    QT_IM_MODULE=xuche \
+    QT_IM_MODULES=xuche \
     "$@"

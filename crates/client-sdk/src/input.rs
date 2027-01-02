@@ -227,7 +227,10 @@ impl InputClient {
         }
     }
 
-    fn request_with_reconnect<F>(&mut self, build_req: F) -> Result<(InputResponse, bool), ClientError>
+    fn request_with_reconnect<F>(
+        &mut self,
+        build_req: F,
+    ) -> Result<(InputResponse, bool), ClientError>
     where
         F: Fn(ContextId) -> InputRequest,
     {
@@ -307,10 +310,8 @@ mod tests {
     impl TempDir {
         fn new(name: &str) -> Self {
             let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "my-ime-sdk-{name}-{}-{id}",
-                std::process::id()
-            ));
+            let path =
+                std::env::temp_dir().join(format!("xuche-sdk-{name}-{}-{id}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("create temp dir");
             Self { path }
@@ -374,8 +375,7 @@ mod tests {
                     read_req(&mut reader),
                     Some(InputRequest::CreateContext { .. })
                 ));
-                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 })
-                    .expect("write");
+                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 }).expect("write");
 
                 assert!(matches!(
                     read_req(&mut reader),
@@ -448,8 +448,7 @@ mod tests {
                     read_req(&mut reader),
                     Some(InputRequest::CreateContext { .. })
                 ));
-                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 })
-                    .expect("write");
+                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 }).expect("write");
             }
 
             // Connection #2 handles SetCursorRect retry + subsequent Reset.
@@ -511,8 +510,7 @@ mod tests {
                     read_req(&mut reader),
                     Some(InputRequest::CreateContext { .. })
                 ));
-                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 })
-                    .expect("write");
+                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 }).expect("write");
 
                 assert!(matches!(
                     read_req(&mut reader),
@@ -536,8 +534,7 @@ mod tests {
                     read_req(&mut reader),
                     Some(InputRequest::CreateContext { .. })
                 ));
-                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 2 })
-                    .expect("write");
+                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 2 }).expect("write");
 
                 let _ = read_req(&mut reader);
                 // Drop socket without sending a response -> client retry roundtrip gets EOF.

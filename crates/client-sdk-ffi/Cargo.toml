@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [lib]
-name = "my_ime_client"
+name = "xuche_client"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

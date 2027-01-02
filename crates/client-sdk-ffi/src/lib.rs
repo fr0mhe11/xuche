@@ -14,10 +14,10 @@ use std::ptr;
 use client_sdk::InputClient;
 use protocol::{KeyResponse, Modifiers, ProtocolKind};
 
-/// Frontend protocol identifier matching `include/my_ime_client.h`.
+/// Frontend protocol identifier matching `include/xuche_client.h`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MyImeProtocol {
+pub enum XucheProtocol {
     Wayland = 0,
     Gtk = 1,
     Qt = 2,
@@ -26,40 +26,40 @@ pub enum MyImeProtocol {
     Test = 5,
 }
 
-pub const MY_IME_PROTOCOL_WAYLAND: u32 = MyImeProtocol::Wayland as u32;
-pub const MY_IME_PROTOCOL_GTK: u32 = MyImeProtocol::Gtk as u32;
-pub const MY_IME_PROTOCOL_QT: u32 = MyImeProtocol::Qt as u32;
-pub const MY_IME_PROTOCOL_XIM: u32 = MyImeProtocol::Xim as u32;
-pub const MY_IME_PROTOCOL_IBUS: u32 = MyImeProtocol::Ibus as u32;
-pub const MY_IME_PROTOCOL_TEST: u32 = MyImeProtocol::Test as u32;
+pub const XUCHE_PROTOCOL_WAYLAND: u32 = XucheProtocol::Wayland as u32;
+pub const XUCHE_PROTOCOL_GTK: u32 = XucheProtocol::Gtk as u32;
+pub const XUCHE_PROTOCOL_QT: u32 = XucheProtocol::Qt as u32;
+pub const XUCHE_PROTOCOL_XIM: u32 = XucheProtocol::Xim as u32;
+pub const XUCHE_PROTOCOL_IBUS: u32 = XucheProtocol::Ibus as u32;
+pub const XUCHE_PROTOCOL_TEST: u32 = XucheProtocol::Test as u32;
 
 /// Modifier bitmask constants synchronized 1:1 with `protocol::Modifiers`.
-pub const MY_IME_MOD_SHIFT: u32 = 1 << 0;
-pub const MY_IME_MOD_CTRL: u32 = 1 << 1;
-pub const MY_IME_MOD_ALT: u32 = 1 << 2;
-pub const MY_IME_MOD_SUPER: u32 = 1 << 3;
-pub const MY_IME_MOD_CAPS_LOCK: u32 = 1 << 4;
-pub const MY_IME_MOD_ALT_GR: u32 = 1 << 5;
-pub const MY_IME_MOD_LEVEL5: u32 = 1 << 6;
+pub const XUCHE_MOD_SHIFT: u32 = 1 << 0;
+pub const XUCHE_MOD_CTRL: u32 = 1 << 1;
+pub const XUCHE_MOD_ALT: u32 = 1 << 2;
+pub const XUCHE_MOD_SUPER: u32 = 1 << 3;
+pub const XUCHE_MOD_CAPS_LOCK: u32 = 1 << 4;
+pub const XUCHE_MOD_ALT_GR: u32 = 1 << 5;
+pub const XUCHE_MOD_LEVEL5: u32 = 1 << 6;
 
 /// Opaque client handle owning a synchronous `client_sdk::InputClient`.
-pub struct MyImeClient {
+pub struct XucheClient {
     inner: InputClient,
 }
 
 /// Atomic key/flush response returned across the C ABI.
 ///
 /// Non-NULL `commit` and `preedit` strings are UTF-8, NUL-terminated, and owned
-/// by the caller; release them with [`my_ime_key_response_free`].
+/// by the caller; release them with [`xuche_key_response_free`].
 #[repr(C)]
 #[derive(Debug)]
-pub struct MyImeKeyResponse {
+pub struct XucheKeyResponse {
     pub handled: bool,
     pub commit: *mut c_char,
     pub preedit: *mut c_char,
 }
 
-impl MyImeKeyResponse {
+impl XucheKeyResponse {
     pub const fn fail_open() -> Self {
         Self {
             handled: false,
@@ -79,12 +79,12 @@ impl MyImeKeyResponse {
 
 fn protocol_from_u32(protocol: u32) -> Option<ProtocolKind> {
     match protocol {
-        MY_IME_PROTOCOL_WAYLAND => Some(ProtocolKind::Wayland),
-        MY_IME_PROTOCOL_GTK => Some(ProtocolKind::Gtk),
-        MY_IME_PROTOCOL_QT => Some(ProtocolKind::Qt),
-        MY_IME_PROTOCOL_XIM => Some(ProtocolKind::Xim),
-        MY_IME_PROTOCOL_IBUS => Some(ProtocolKind::Ibus),
-        MY_IME_PROTOCOL_TEST => Some(ProtocolKind::Test),
+        XUCHE_PROTOCOL_WAYLAND => Some(ProtocolKind::Wayland),
+        XUCHE_PROTOCOL_GTK => Some(ProtocolKind::Gtk),
+        XUCHE_PROTOCOL_QT => Some(ProtocolKind::Qt),
+        XUCHE_PROTOCOL_XIM => Some(ProtocolKind::Xim),
+        XUCHE_PROTOCOL_IBUS => Some(ProtocolKind::Ibus),
+        XUCHE_PROTOCOL_TEST => Some(ProtocolKind::Test),
         _ => None,
     }
 }
@@ -94,11 +94,7 @@ fn string_to_c_ptr(text: String) -> *mut c_char {
         Ok(cstr) => cstr.into_raw(),
         Err(nul_err) => {
             // Strip any interior NUL bytes so CString creation never panics across FFI.
-            let sanitized: Vec<u8> = nul_err
-                .into_vec()
-                .into_iter()
-                .filter(|&b| b != 0)
-                .collect();
+            let sanitized: Vec<u8> = nul_err.into_vec().into_iter().filter(|&b| b != 0).collect();
             match CString::new(sanitized) {
                 Ok(cstr) => cstr.into_raw(),
                 Err(_) => ptr::null_mut(),
@@ -107,23 +103,23 @@ fn string_to_c_ptr(text: String) -> *mut c_char {
     }
 }
 
-/// Creates a new `MyImeClient` using the default daemon socket directory.
+/// Creates a new `XucheClient` using the default daemon socket directory.
 ///
 /// Returns `NULL` if `protocol` is unknown or if an internal panic occurs.
 #[no_mangle]
-pub extern "C" fn my_ime_client_new(protocol: u32) -> *mut MyImeClient {
+pub extern "C" fn xuche_client_new(protocol: u32) -> *mut XucheClient {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(kind) = protocol_from_u32(protocol) else {
             return ptr::null_mut();
         };
-        Box::into_raw(Box::new(MyImeClient {
+        Box::into_raw(Box::new(XucheClient {
             inner: InputClient::new(kind),
         }))
     }))
     .unwrap_or(ptr::null_mut())
 }
 
-/// Creates a new `MyImeClient` targeting an explicit daemon `socket_dir`
+/// Creates a new `XucheClient` targeting an explicit daemon `socket_dir`
 /// (primarily for isolated tests).
 ///
 /// Returns `NULL` if `protocol` is unknown, `socket_dir` is `NULL` or empty,
@@ -133,10 +129,10 @@ pub extern "C" fn my_ime_client_new(protocol: u32) -> *mut MyImeClient {
 /// If `socket_dir` is non-NULL, it must point to a valid NUL-terminated C string
 /// readable for the duration of this call.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_client_new_with_socket_dir(
+pub unsafe extern "C" fn xuche_client_new_with_socket_dir(
     protocol: u32,
     socket_dir: *const c_char,
-) -> *mut MyImeClient {
+) -> *mut XucheClient {
     catch_unwind(AssertUnwindSafe(|| {
         if socket_dir.is_null() {
             return ptr::null_mut();
@@ -151,27 +147,27 @@ pub unsafe extern "C" fn my_ime_client_new_with_socket_dir(
             return ptr::null_mut();
         }
         let path = PathBuf::from(OsStr::from_bytes(bytes));
-        Box::into_raw(Box::new(MyImeClient {
+        Box::into_raw(Box::new(XucheClient {
             inner: InputClient::with_socket_dir(path, kind),
         }))
     }))
     .unwrap_or(ptr::null_mut())
 }
 
-/// Frees a `MyImeClient` created by [`my_ime_client_new`] or
-/// [`my_ime_client_new_with_socket_dir`]. Passing `NULL` is a safe no-op.
+/// Frees a `XucheClient` created by [`xuche_client_new`] or
+/// [`xuche_client_new_with_socket_dir`]. Passing `NULL` is a safe no-op.
 ///
 /// # Safety
 /// If `client` is non-NULL, it must be a live pointer previously returned by
-/// `my_ime_client_new*` and must not be freed more than once or used afterwards.
+/// `xuche_client_new*` and must not be freed more than once or used afterwards.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_client_free(client: *mut MyImeClient) {
+pub unsafe extern "C" fn xuche_client_free(client: *mut XucheClient) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if client.is_null() {
             return;
         }
         // SAFETY: Caller guarantees `client` was allocated via `Box::into_raw`
-        // in `my_ime_client_new*` and has not been freed yet.
+        // in `xuche_client_new*` and has not been freed yet.
         let boxed = unsafe { Box::from_raw(client) };
         drop(boxed);
     }));
@@ -181,15 +177,15 @@ pub unsafe extern "C" fn my_ime_client_free(client: *mut MyImeClient) {
 /// Returns `false` on `NULL`, disconnect, or panic.
 ///
 /// # Safety
-/// If `client` is non-NULL, it must point to a valid, live `MyImeClient` with
+/// If `client` is non-NULL, it must point to a valid, live `XucheClient` with
 /// no concurrent mutable access for the duration of this call.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_client_is_connected(client: *const MyImeClient) -> bool {
+pub unsafe extern "C" fn xuche_client_is_connected(client: *const XucheClient) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         if client.is_null() {
             return false;
         }
-        // SAFETY: Caller guarantees `client` is a valid, live `MyImeClient` pointer
+        // SAFETY: Caller guarantees `client` is a valid, live `XucheClient` pointer
         // with no concurrent mutable access for this call.
         let handle = unsafe { &*client };
         handle.inner.is_connected()
@@ -200,14 +196,14 @@ pub unsafe extern "C" fn my_ime_client_is_connected(client: *const MyImeClient) 
 /// Notifies the daemon that the input context gained focus. `NULL` is a no-op.
 ///
 /// # Safety
-/// If `client` is non-NULL, it must point to a valid, exclusively accessed `MyImeClient`.
+/// If `client` is non-NULL, it must point to a valid, exclusively accessed `XucheClient`.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_client_focus_in(client: *mut MyImeClient) {
+pub unsafe extern "C" fn xuche_client_focus_in(client: *mut XucheClient) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if client.is_null() {
             return;
         }
-        // SAFETY: Caller guarantees `client` is a valid, live `MyImeClient` pointer
+        // SAFETY: Caller guarantees `client` is a valid, live `XucheClient` pointer
         // with exclusive access for this call.
         let handle = unsafe { &mut *client };
         let _ = handle.inner.focus_in();
@@ -218,38 +214,38 @@ pub unsafe extern "C" fn my_ime_client_focus_in(client: *mut MyImeClient) {
 /// commit/preedit update. Returns Fail-Open on `NULL`, disconnect, or panic.
 ///
 /// # Safety
-/// If `client` is non-NULL, it must point to a valid, exclusively accessed `MyImeClient`.
+/// If `client` is non-NULL, it must point to a valid, exclusively accessed `XucheClient`.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_client_focus_out(client: *mut MyImeClient) -> MyImeKeyResponse {
+pub unsafe extern "C" fn xuche_client_focus_out(client: *mut XucheClient) -> XucheKeyResponse {
     catch_unwind(AssertUnwindSafe(|| {
         if client.is_null() {
-            return MyImeKeyResponse::fail_open();
+            return XucheKeyResponse::fail_open();
         }
-        // SAFETY: Caller guarantees `client` is a valid, live `MyImeClient` pointer
+        // SAFETY: Caller guarantees `client` is a valid, live `XucheClient` pointer
         // with exclusive access for this call.
         let handle = unsafe { &mut *client };
-        MyImeKeyResponse::from_key_response(handle.inner.focus_out())
+        XucheKeyResponse::from_key_response(handle.inner.focus_out())
     }))
-    .unwrap_or_else(|_| MyImeKeyResponse::fail_open())
+    .unwrap_or_else(|_| XucheKeyResponse::fail_open())
 }
 
 /// Resets the input context composition state and returns any flushed commit/preedit
 /// update. Returns Fail-Open on `NULL`, disconnect, or panic.
 ///
 /// # Safety
-/// If `client` is non-NULL, it must point to a valid, exclusively accessed `MyImeClient`.
+/// If `client` is non-NULL, it must point to a valid, exclusively accessed `XucheClient`.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_client_reset(client: *mut MyImeClient) -> MyImeKeyResponse {
+pub unsafe extern "C" fn xuche_client_reset(client: *mut XucheClient) -> XucheKeyResponse {
     catch_unwind(AssertUnwindSafe(|| {
         if client.is_null() {
-            return MyImeKeyResponse::fail_open();
+            return XucheKeyResponse::fail_open();
         }
-        // SAFETY: Caller guarantees `client` is a valid, live `MyImeClient` pointer
+        // SAFETY: Caller guarantees `client` is a valid, live `XucheClient` pointer
         // with exclusive access for this call.
         let handle = unsafe { &mut *client };
-        MyImeKeyResponse::from_key_response(handle.inner.reset())
+        XucheKeyResponse::from_key_response(handle.inner.reset())
     }))
-    .unwrap_or_else(|_| MyImeKeyResponse::fail_open())
+    .unwrap_or_else(|_| XucheKeyResponse::fail_open())
 }
 
 /// Forwards a key event to the daemon and returns the atomic composition response.
@@ -257,36 +253,36 @@ pub unsafe extern "C" fn my_ime_client_reset(client: *mut MyImeClient) -> MyImeK
 /// disconnect, timeout, or panic.
 ///
 /// # Safety
-/// If `client` is non-NULL, it must point to a valid, exclusively accessed `MyImeClient`.
+/// If `client` is non-NULL, it must point to a valid, exclusively accessed `XucheClient`.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_client_key_event(
-    client: *mut MyImeClient,
+pub unsafe extern "C" fn xuche_client_key_event(
+    client: *mut XucheClient,
     keycode: u32,
     keysym: u32,
     modifiers: u32,
     pressed: bool,
-) -> MyImeKeyResponse {
+) -> XucheKeyResponse {
     catch_unwind(AssertUnwindSafe(|| {
         if client.is_null() {
-            return MyImeKeyResponse::fail_open();
+            return XucheKeyResponse::fail_open();
         }
-        // SAFETY: Caller guarantees `client` is a valid, live `MyImeClient` pointer
+        // SAFETY: Caller guarantees `client` is a valid, live `XucheClient` pointer
         // with exclusive access for this call.
         let handle = unsafe { &mut *client };
         let mods = Modifiers::from_bits_truncate(modifiers);
         let resp = handle.inner.key_event(keycode, keysym, mods, pressed);
-        MyImeKeyResponse::from_key_response(resp)
+        XucheKeyResponse::from_key_response(resp)
     }))
-    .unwrap_or_else(|_| MyImeKeyResponse::fail_open())
+    .unwrap_or_else(|_| XucheKeyResponse::fail_open())
 }
 
 /// Updates the cursor rectangle reported to the daemon. `NULL` is a no-op.
 ///
 /// # Safety
-/// If `client` is non-NULL, it must point to a valid, exclusively accessed `MyImeClient`.
+/// If `client` is non-NULL, it must point to a valid, exclusively accessed `XucheClient`.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_client_set_cursor_rect(
-    client: *mut MyImeClient,
+pub unsafe extern "C" fn xuche_client_set_cursor_rect(
+    client: *mut XucheClient,
     x: i32,
     y: i32,
     w: i32,
@@ -296,7 +292,7 @@ pub unsafe extern "C" fn my_ime_client_set_cursor_rect(
         if client.is_null() {
             return;
         }
-        // SAFETY: Caller guarantees `client` is a valid, live `MyImeClient` pointer
+        // SAFETY: Caller guarantees `client` is a valid, live `XucheClient` pointer
         // with exclusive access for this call.
         let handle = unsafe { &mut *client };
         let _ = handle.inner.set_cursor_rect(x, y, w, h);
@@ -307,15 +303,15 @@ pub unsafe extern "C" fn my_ime_client_set_cursor_rect(
 /// resets both pointers to `NULL`. Safe to call with `NULL` or multiple times.
 ///
 /// # Safety
-/// If `resp` is non-NULL, it must point to a valid `MyImeKeyResponse` whose non-NULL
+/// If `resp` is non-NULL, it must point to a valid `XucheKeyResponse` whose non-NULL
 /// string fields were produced by this library and have not been freed externally.
 #[no_mangle]
-pub unsafe extern "C" fn my_ime_key_response_free(resp: *mut MyImeKeyResponse) {
+pub unsafe extern "C" fn xuche_key_response_free(resp: *mut XucheKeyResponse) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if resp.is_null() {
             return;
         }
-        // SAFETY: Caller guarantees `resp` points to a valid `MyImeKeyResponse`
+        // SAFETY: Caller guarantees `resp` points to a valid `XucheKeyResponse`
         // with exclusive access for this call.
         let resp = unsafe { &mut *resp };
         if !resp.commit.is_null() {
@@ -339,21 +335,21 @@ mod tests {
 
     #[test]
     fn modifier_constants_match_protocol_modifiers_exactly() {
-        assert_eq!(MY_IME_MOD_SHIFT, Modifiers::SHIFT.bits());
-        assert_eq!(MY_IME_MOD_CTRL, Modifiers::CTRL.bits());
-        assert_eq!(MY_IME_MOD_ALT, Modifiers::ALT.bits());
-        assert_eq!(MY_IME_MOD_SUPER, Modifiers::SUPER.bits());
-        assert_eq!(MY_IME_MOD_CAPS_LOCK, Modifiers::CAPS_LOCK.bits());
-        assert_eq!(MY_IME_MOD_ALT_GR, Modifiers::ALT_GR.bits());
-        assert_eq!(MY_IME_MOD_LEVEL5, Modifiers::LEVEL5.bits());
+        assert_eq!(XUCHE_MOD_SHIFT, Modifiers::SHIFT.bits());
+        assert_eq!(XUCHE_MOD_CTRL, Modifiers::CTRL.bits());
+        assert_eq!(XUCHE_MOD_ALT, Modifiers::ALT.bits());
+        assert_eq!(XUCHE_MOD_SUPER, Modifiers::SUPER.bits());
+        assert_eq!(XUCHE_MOD_CAPS_LOCK, Modifiers::CAPS_LOCK.bits());
+        assert_eq!(XUCHE_MOD_ALT_GR, Modifiers::ALT_GR.bits());
+        assert_eq!(XUCHE_MOD_LEVEL5, Modifiers::LEVEL5.bits());
         assert_eq!(
-            MY_IME_MOD_SHIFT
-                | MY_IME_MOD_CTRL
-                | MY_IME_MOD_ALT
-                | MY_IME_MOD_SUPER
-                | MY_IME_MOD_CAPS_LOCK
-                | MY_IME_MOD_ALT_GR
-                | MY_IME_MOD_LEVEL5,
+            XUCHE_MOD_SHIFT
+                | XUCHE_MOD_CTRL
+                | XUCHE_MOD_ALT
+                | XUCHE_MOD_SUPER
+                | XUCHE_MOD_CAPS_LOCK
+                | XUCHE_MOD_ALT_GR
+                | XUCHE_MOD_LEVEL5,
             Modifiers::all().bits()
         );
     }
@@ -361,27 +357,24 @@ mod tests {
     #[test]
     fn protocol_constants_map_all_variants_and_reject_invalid() {
         assert_eq!(
-            protocol_from_u32(MY_IME_PROTOCOL_WAYLAND),
+            protocol_from_u32(XUCHE_PROTOCOL_WAYLAND),
             Some(ProtocolKind::Wayland)
         );
         assert_eq!(
-            protocol_from_u32(MY_IME_PROTOCOL_GTK),
+            protocol_from_u32(XUCHE_PROTOCOL_GTK),
             Some(ProtocolKind::Gtk)
         );
+        assert_eq!(protocol_from_u32(XUCHE_PROTOCOL_QT), Some(ProtocolKind::Qt));
         assert_eq!(
-            protocol_from_u32(MY_IME_PROTOCOL_QT),
-            Some(ProtocolKind::Qt)
-        );
-        assert_eq!(
-            protocol_from_u32(MY_IME_PROTOCOL_XIM),
+            protocol_from_u32(XUCHE_PROTOCOL_XIM),
             Some(ProtocolKind::Xim)
         );
         assert_eq!(
-            protocol_from_u32(MY_IME_PROTOCOL_IBUS),
+            protocol_from_u32(XUCHE_PROTOCOL_IBUS),
             Some(ProtocolKind::Ibus)
         );
         assert_eq!(
-            protocol_from_u32(MY_IME_PROTOCOL_TEST),
+            protocol_from_u32(XUCHE_PROTOCOL_TEST),
             Some(ProtocolKind::Test)
         );
         assert_eq!(protocol_from_u32(99), None);
@@ -405,25 +398,24 @@ mod tests {
         use protocol::{read_ndjson, write_ndjson, InputRequest, InputResponse};
 
         // 1. NULL pointer returns false safely.
-        assert!(!unsafe { my_ime_client_is_connected(ptr::null()) });
+        assert!(!unsafe { xuche_client_is_connected(ptr::null()) });
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "my-ime-ffi-conn-test-{}-{nanos}",
+            "xuche-ffi-conn-test-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp socket dir");
         let dir_cstr = CString::new(dir.as_os_str().as_bytes()).expect("dir cstr");
 
         // 2. Fresh client with no daemon listening is disconnected.
-        let client = unsafe {
-            my_ime_client_new_with_socket_dir(MY_IME_PROTOCOL_GTK, dir_cstr.as_ptr())
-        };
+        let client =
+            unsafe { xuche_client_new_with_socket_dir(XUCHE_PROTOCOL_GTK, dir_cstr.as_ptr()) };
         assert!(!client.is_null());
-        assert!(!unsafe { my_ime_client_is_connected(client) });
+        assert!(!unsafe { xuche_client_is_connected(client) });
 
         // 3. Spin up a minimal mock daemon answering CreateContext + FocusIn, then dropping on KeyEvent.
         let sock_path = dir.join("input.sock");
@@ -438,7 +430,8 @@ mod tests {
                 while let Ok(Some(req)) = read_ndjson::<_, InputRequest>(&mut reader) {
                     match req {
                         InputRequest::CreateContext { .. } => {
-                            let _ = write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 });
+                            let _ =
+                                write_ndjson(&mut writer, &InputResponse::ContextCreated { id: 1 });
                         }
                         InputRequest::FocusIn { .. } => {
                             let _ = write_ndjson(&mut writer, &InputResponse::Ok);
@@ -453,18 +446,18 @@ mod tests {
             }
         });
 
-        unsafe { my_ime_client_focus_in(client) };
-        assert!(unsafe { my_ime_client_is_connected(client) });
+        unsafe { xuche_client_focus_in(client) };
+        assert!(unsafe { xuche_client_is_connected(client) });
 
         // 4. Next key_event hits EOF -> Fail-Open and marks disconnected.
-        let mut resp = unsafe { my_ime_client_key_event(client, 19, b'r' as u32, 0, true) };
+        let mut resp = unsafe { xuche_client_key_event(client, 19, b'r' as u32, 0, true) };
         assert!(!resp.handled);
         assert!(resp.commit.is_null());
         assert!(resp.preedit.is_null());
-        unsafe { my_ime_key_response_free(&mut resp) };
-        assert!(!unsafe { my_ime_client_is_connected(client) });
+        unsafe { xuche_key_response_free(&mut resp) };
+        assert!(!unsafe { xuche_client_is_connected(client) });
 
-        unsafe { my_ime_client_free(client) };
+        unsafe { xuche_client_free(client) };
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }

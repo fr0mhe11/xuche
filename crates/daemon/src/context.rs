@@ -216,14 +216,7 @@ impl ContextManager {
         }
     }
 
-    fn set_cursor_rect(
-        &mut self,
-        id: ContextId,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-    ) -> HandleResult {
+    fn set_cursor_rect(&mut self, id: ContextId, x: i32, y: i32, w: i32, h: i32) -> HandleResult {
         if !self.contexts.contains_key(&id) {
             return HandleResult::response_only(unknown_context(id));
         }

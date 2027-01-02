@@ -61,11 +61,7 @@ impl Default for ModifierMap {
 impl ModifierMap {
     /// Derives `Alt`, `Super`, `NumLock`, `Mode_switch`/`AltGr`, and `Level5` masks
     /// from an X11 `GetModifierMapping` reply (8 rows: Shift, Lock, Control, Mod1..Mod5).
-    pub fn from_raw(
-        keycodes_per_modifier: u8,
-        keycodes: &[u8],
-        keymap: &X11Keymap,
-    ) -> Self {
+    pub fn from_raw(keycodes_per_modifier: u8, keycodes: &[u8], keymap: &X11Keymap) -> Self {
         let per_mod = usize::from(keycodes_per_modifier);
         if per_mod == 0 {
             return Self::default();
@@ -103,7 +99,11 @@ impl ModifierMap {
 
         let defaults = Self::default();
         Self {
-            alt_mask: if alt_mask != 0 { alt_mask } else { defaults.alt_mask },
+            alt_mask: if alt_mask != 0 {
+                alt_mask
+            } else {
+                defaults.alt_mask
+            },
             super_mask: if super_mask != 0 {
                 super_mask
             } else {
@@ -289,7 +289,11 @@ impl X11Keymap {
 
         if is_keypad_keysym(col0) || is_keypad_keysym(col1) {
             let want_shifted = shift ^ num_lock;
-            return if want_shifted && col1 != 0 { col1 } else { col0 };
+            return if want_shifted && col1 != 0 {
+                col1
+            } else {
+                col0
+            };
         }
 
         if shift {

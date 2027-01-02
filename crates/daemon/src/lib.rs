@@ -1,4 +1,4 @@
-//! Central `my-ime` daemon library exposing `ContextManager` and the async two-socket server.
+//! Central `xuche` daemon library exposing `ContextManager` and the async two-socket server.
 
 pub mod context;
 pub mod server;

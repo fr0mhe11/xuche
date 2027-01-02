@@ -1,4 +1,4 @@
-"""GTK4 + Libadwaita Preferences UI for `my-ime`."""
+"""GTK4 + Libadwaita Preferences UI for `xuche`."""
 
 from __future__ import annotations
 
@@ -174,7 +174,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         socket_dir: Path,
         script_path: Optional[Path] = None,
     ) -> None:
-        super().__init__(application=app, title="My IME Settings")
+        super().__init__(application=app, title="Xuche Settings")
         self.set_default_size(680, 740)
         self.set_size_request(520, 520)
 
@@ -198,7 +198,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append("Reset to Defaults…", "win.reset-defaults")
         menu.append("Open Config Folder", "win.open-config-dir")
-        menu.append("About My IME", "win.about")
+        menu.append("About Xuche", "win.about")
 
         menu_btn = Gtk.MenuButton()
         menu_btn.set_icon_name("open-menu-symbolic")
@@ -607,7 +607,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             self._status_icon.remove_css_class("success")
             self._daemon_action_btn.set_label("Start")
             self._daemon_action_btn.add_css_class("suggested-action")
-            self._daemon_action_btn.set_tooltip_text("Start my-ime-daemon")
+            self._daemon_action_btn.set_tooltip_text("Start xuche-daemon")
         else:
             mode_label = "Hangul" if status.mode == "hangul" else "Latin"
             ctx_word = "context" if status.active_contexts == 1 else "contexts"
@@ -620,7 +620,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             self._status_icon.add_css_class("success")
             self._daemon_action_btn.set_label("Restart")
             self._daemon_action_btn.remove_css_class("suggested-action")
-            self._daemon_action_btn.set_tooltip_text("Restart my-ime-daemon")
+            self._daemon_action_btn.set_tooltip_text("Restart xuche-daemon")
 
     def _refresh_daemon_status(self) -> None:
         try:
@@ -804,17 +804,17 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def _show_about(self) -> None:
         about = Adw.AboutDialog(
-            application_name="My IME Settings",
+            application_name="Xuche Settings",
             application_icon="preferences-desktop-keyboard",
             version=VERSION,
-            developer_name="my-ime",
+            developer_name="xuche",
             comments="Modular Korean Hangul Input Method for Linux / Wayland / GNOME",
             license_type=Gtk.License.MIT_X11,
         )
         about.present(self)
 
 
-class MyImeSettingsApp(Adw.Application):
+class XucheSettingsApp(Adw.Application):
     """Libadwaita settings application."""
 
     def __init__(
@@ -845,14 +845,14 @@ class MyImeSettingsApp(Adw.Application):
 
 def parse_cli_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(
-        prog="my-ime-settings",
-        description="GTK4 + Libadwaita settings GUI for my-ime",
+        prog="xuche-settings",
+        description="GTK4 + Libadwaita settings GUI for xuche",
     )
     parser.add_argument(
         "--config",
         type=Path,
         default=None,
-        help="Path to config.toml (defaults to $XDG_CONFIG_HOME/my-ime/config.toml)",
+        help="Path to config.toml (defaults to $XDG_CONFIG_HOME/xuche/config.toml)",
     )
     parser.add_argument(
         "--socket-dir",
@@ -867,7 +867,7 @@ def run_app(argv: list[str], script_path: Optional[Path] = None) -> int:
     ns, gtk_args = parse_cli_args(argv)
     config_path = ns.config if ns.config is not None else default_config_path()
     socket_dir = ns.socket_dir if ns.socket_dir is not None else default_socket_dir()
-    app = MyImeSettingsApp(
+    app = XucheSettingsApp(
         config_path=config_path,
         socket_dir=socket_dir,
         script_path=script_path,

@@ -23,10 +23,8 @@ struct TempCtrlDir {
 impl TempCtrlDir {
     fn new(name: &str) -> Self {
         let id = CTRL_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "my-ime-ctrl-e2e-{name}-{}-{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("xuche-ctrl-e2e-{name}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -211,9 +209,13 @@ flexible_compose_order = false
     running.wait_shutdown().await;
     running.shutdown().await;
 
-    client_thread.join().expect("client thread finished cleanly");
+    client_thread
+        .join()
+        .expect("client thread finished cleanly");
     assert!(
-        sub_thread.join().expect("subscriber thread finished cleanly"),
+        sub_thread
+            .join()
+            .expect("subscriber thread finished cleanly"),
         "subscriber must have received at least one event before EOF"
     );
 }

@@ -260,10 +260,7 @@ mod tests {
 
     #[test]
     fn consecutive_activate_without_deactivate_flushes_previous_context_before_focus_in() {
-        let dir = std::env::temp_dir().join(format!(
-            "my-ime-wayland-v1-h2-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("xuche-wayland-v1-h2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
 

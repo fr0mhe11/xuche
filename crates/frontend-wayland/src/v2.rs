@@ -33,10 +33,7 @@ const DEFERRED_PREEDIT_FALLBACK: Duration = Duration::from_millis(16);
 ///
 /// `ContentHint::SensitiveData` alone (e.g. incognito/private tabs) and
 /// `ContentPurpose::Terminal` are intentionally NOT blocked.
-pub fn is_sensitive_content_v2(
-    hint: WEnum<ContentHint>,
-    purpose: WEnum<ContentPurpose>,
-) -> bool {
+pub fn is_sensitive_content_v2(hint: WEnum<ContentHint>, purpose: WEnum<ContentPurpose>) -> bool {
     let sensitive_purpose = matches!(
         purpose,
         WEnum::Value(ContentPurpose::Password | ContentPurpose::Pin)
@@ -360,9 +357,7 @@ impl V2State {
         if self.sensitive_content {
             log_debug!("v2: surrounding_text [REDACTED]");
         } else {
-            log_debug!(
-                "v2: surrounding_text bytes={text_len} cursor={cursor} anchor={anchor}"
-            );
+            log_debug!("v2: surrounding_text bytes={text_len} cursor={cursor} anchor={anchor}");
         }
     }
 
@@ -449,11 +444,7 @@ impl V2State {
         // External text/cursor change inside the same focused field (e.g. clicking
         // elsewhere in the editor without deactivate): reset daemon composition and
         // clear any active preedit so stale Hangul does not merge at the new cursor.
-        if self.active
-            && !tr.should_activate
-            && !self.sensitive_content
-            && tr.other_change_cause
-        {
+        if self.active && !tr.should_activate && !self.sensitive_content && tr.other_change_cause {
             if !self.last_preedit.is_empty() || self.deferred_preedit.is_some() {
                 log_debug!(
                     "v2: TextChangeCause::Other while composing (last_len={}, deferred={}) -> reset",
@@ -856,11 +847,7 @@ mod tests {
         );
 
         // 6. Space flush (commit "ㄴ", preedit ""): commits "ㄴ" + Clear.
-        let p6 = plan_v2_response(
-            "ㄴ",
-            false,
-            &KeyResponse::flush_and_bypass("ㄴ".into()),
-        );
+        let p6 = plan_v2_response("ㄴ", false, &KeyResponse::flush_and_bypass("ㄴ".into()));
         assert_eq!(
             p6,
             V2CommitPlan {

@@ -1,4 +1,4 @@
-"""Unit, mock-IPC, and real-daemon cross-language E2E tests for `my-ime-settings`."""
+"""Unit, mock-IPC, and real-daemon cross-language E2E tests for `xuche-settings`."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ REPO_ROOT = SETTINGS_DIR.parent.parent
 if str(SETTINGS_DIR) not in sys.path:
     sys.path.insert(0, str(SETTINGS_DIR))
 
-from my_ime_settings.config_io import (  # noqa: E402
+from xuche_settings.config_io import (  # noqa: E402
     ConfigError,
     KEYSYM_ALT_R,
     KEYSYM_CAPS_LOCK,
@@ -36,7 +36,7 @@ from my_ime_settings.config_io import (  # noqa: E402
     parse_key_binding,
     save_config_atomic,
 )
-from my_ime_settings.ipc import (  # noqa: E402
+from xuche_settings.ipc import (  # noqa: E402
     IpcError,
     query_status,
     reload_config,
@@ -135,7 +135,7 @@ compose_choseong_ssang = true
 
     def test_load_missing_and_atomic_save(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            cfg_path = Path(td) / "nested" / "my-ime" / "config.toml"
+            cfg_path = Path(td) / "nested" / "xuche" / "config.toml"
             self.assertEqual(load_config_or_default(cfg_path), SettingsConfig.defaults())
 
             updated = SettingsConfig(
@@ -226,7 +226,7 @@ class CrossLanguageDaemonE2eTests(unittest.TestCase):
 
     def _find_daemon_binary(self) -> Path | None:
         for profile in ("release", "debug"):
-            candidate = REPO_ROOT / "target" / profile / "my-ime-daemon"
+            candidate = REPO_ROOT / "target" / profile / "xuche-daemon"
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate
         return None
@@ -234,7 +234,7 @@ class CrossLanguageDaemonE2eTests(unittest.TestCase):
     def test_python_save_and_reload_against_real_rust_daemon(self) -> None:
         daemon_bin = self._find_daemon_binary()
         if daemon_bin is None:
-            self.skipTest("my-ime-daemon binary not built yet")
+            self.skipTest("xuche-daemon binary not built yet")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -246,7 +246,7 @@ class CrossLanguageDaemonE2eTests(unittest.TestCase):
             save_config_atomic(cfg_path, initial)
 
             env = os.environ.copy()
-            env["MY_IME_SOCKET_DIR"] = str(sock_dir)
+            env["XUCHE_SOCKET_DIR"] = str(sock_dir)
             proc = subprocess.Popen(
                 [str(daemon_bin), "--config", str(cfg_path)],
                 env=env,
@@ -305,25 +305,25 @@ class CrossLanguageDaemonE2eTests(unittest.TestCase):
 
 class GtkModuleImportTests(unittest.TestCase):
     def test_app_and_dialog_modules_import_and_parse_args(self) -> None:
-        from my_ime_settings.app import (  # noqa: PLC0415
+        from xuche_settings.app import (  # noqa: PLC0415
             format_xkb_layout_label,
             is_gnome_wayland_session,
             parse_cli_args,
             parse_gsettings_xkb_layout,
             parse_localectl_xkb_layout,
         )
-        from my_ime_settings.key_dialog import KeyCaptureDialog  # noqa: PLC0415
+        from xuche_settings.key_dialog import KeyCaptureDialog  # noqa: PLC0415
 
         self.assertIsNotNone(KeyCaptureDialog)
         self.assertEqual(
-            parse_gsettings_xkb_layout("[('xkb', 'gb'), ('ibus', 'my-ime')]"),
+            parse_gsettings_xkb_layout("[('xkb', 'gb'), ('ibus', 'xuche')]"),
             "gb",
         )
         self.assertEqual(
-            parse_gsettings_xkb_layout("[('xkb', 'us+intl'), ('ibus', 'my-ime')]"),
+            parse_gsettings_xkb_layout("[('xkb', 'us+intl'), ('ibus', 'xuche')]"),
             "us+intl",
         )
-        self.assertIsNone(parse_gsettings_xkb_layout("[('ibus', 'my-ime')]"))
+        self.assertIsNone(parse_gsettings_xkb_layout("[('ibus', 'xuche')]"))
         self.assertEqual(
             parse_localectl_xkb_layout(
                 "   System Locale: LANG=en_US.UTF-8\n"
@@ -339,7 +339,7 @@ class GtkModuleImportTests(unittest.TestCase):
         )
         self.assertEqual(format_xkb_layout_label("se"), "se")
         ns, extra = parse_cli_args(
-            ["my-ime-settings", "--config", "/tmp/a.toml", "--socket-dir", "/tmp/s", "--gapplication-service"]
+            ["xuche-settings", "--config", "/tmp/a.toml", "--socket-dir", "/tmp/s", "--gapplication-service"]
         )
         self.assertEqual(ns.config, Path("/tmp/a.toml"))
         self.assertEqual(ns.socket_dir, Path("/tmp/s"))

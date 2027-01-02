@@ -5,13 +5,13 @@
 #include <QtPlugin>
 #include <qpa/qplatforminputcontextplugin_p.h>
 
-class MyImePlatformInputContextPlugin : public QPlatformInputContextPlugin {
+class XuchePlatformInputContextPlugin : public QPlatformInputContextPlugin {
     Q_OBJECT
-    Q_PLUGIN_METADATA(IID QPlatformInputContextFactoryInterface_iid FILE "my-ime.json")
+    Q_PLUGIN_METADATA(IID QPlatformInputContextFactoryInterface_iid FILE "xuche.json")
 
 public:
-    MyImePlatformInputContextPlugin() = default;
-    ~MyImePlatformInputContextPlugin() override = default;
+    XuchePlatformInputContextPlugin() = default;
+    ~XuchePlatformInputContextPlugin() override = default;
 
     QPlatformInputContext *create(const QString &key, const QStringList &paramList) override;
 };

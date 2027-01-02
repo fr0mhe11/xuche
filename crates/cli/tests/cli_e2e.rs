@@ -1,5 +1,5 @@
-//! End-to-end CLI subprocess tests exercising `my-ime` (`start`, `status`,
-//! `check`, `reload`, `restart`, `stop`) against a real `my-ime-daemon` process
+//! End-to-end CLI subprocess tests exercising `xuche` (`start`, `status`,
+//! `check`, `reload`, `restart`, `stop`) against a real `xuche-daemon` process
 //! in an isolated temporary socket directory.
 
 use std::fs;
@@ -22,10 +22,10 @@ impl TempCliEnv {
     fn new(name: &str) -> Self {
         let id = CLI_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("my-ime-cli-e2e-{name}-{}-{id}", std::process::id()));
+            std::env::temp_dir().join(format!("xuche-cli-e2e-{name}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp cli dir");
-        let cli_bin = PathBuf::from(env!("CARGO_BIN_EXE_my-ime"));
+        let cli_bin = PathBuf::from(env!("CARGO_BIN_EXE_xuche"));
         Self { dir, cli_bin }
     }
 
@@ -49,7 +49,7 @@ impl TempCliEnv {
             .arg(self.config_path())
             .args(args)
             .output()
-            .expect("execute my-ime cli")
+            .expect("execute xuche cli")
     }
 }
 
@@ -67,10 +67,10 @@ fn cli_full_lifecycle_start_status_check_reload_restart_stop() {
         .cli_bin
         .parent()
         .expect("cli bin parent")
-        .join("my-ime-daemon");
+        .join("xuche-daemon");
     assert!(
         daemon_bin.is_file(),
-        "expected sibling my-ime-daemon at {} (build workspace or `-p daemon` first)",
+        "expected sibling xuche-daemon at {} (build workspace or `-p daemon` first)",
         daemon_bin.display()
     );
 
@@ -93,7 +93,7 @@ initial_mode = "hangul"
         "start failed: {}",
         String::from_utf8_lossy(&start1.stderr)
     );
-    assert!(String::from_utf8_lossy(&start1.stdout).contains("started my-ime-daemon"));
+    assert!(String::from_utf8_lossy(&start1.stdout).contains("started xuche-daemon"));
 
     let start2 = env.run(&["start"]);
     assert!(start2.status.success());
@@ -107,7 +107,7 @@ initial_mode = "hangul"
     let pid1 = st1_json["pid"].as_u64().expect("pid in status json");
     assert_eq!(st1_json["layout"].as_str(), Some("dubeolsik"));
 
-    // 4. `my-ime check` succeeds (exit 0) against live daemon.
+    // 4. `xuche check` succeeds (exit 0) against live daemon.
     let chk = env.run(&["check"]);
     assert!(
         chk.status.success(),
@@ -117,7 +117,7 @@ initial_mode = "hangul"
     );
     assert!(String::from_utf8_lossy(&chk.stdout).contains("Engine IPC smoke"));
 
-    // 5. Connect an active client, edit config.toml to sebeolsik_390, and run `my-ime reload`.
+    // 5. Connect an active client, edit config.toml to sebeolsik_390, and run `xuche reload`.
     let mut client = InputClient::with_socket_dir(env.socket_dir(), ProtocolKind::Ibus);
     assert!(client.connect().is_ok());
     assert!(client.focus_in());
@@ -142,7 +142,7 @@ flexible_compose_order = true
     client.key_event(KEY_K, 0, Modifiers::empty(), true); // ㄱ -> 가
     assert_eq!(client.reset().commit.as_deref(), Some("가"));
 
-    // 6. Broken TOML -> `my-ime reload` returns non-zero while daemon keeps sebeolsik_390.
+    // 6. Broken TOML -> `xuche reload` returns non-zero while daemon keeps sebeolsik_390.
     env.write_config("layout = [invalid toml\n");
     let bad_rel = env.run(&["reload"]);
     assert!(!bad_rel.status.success());
@@ -152,7 +152,7 @@ flexible_compose_order = true
         serde_json::from_slice(&st_after_bad.stdout).expect("parse status");
     assert_eq!(st_after_bad_json["layout"].as_str(), Some("sebeolsik_390"));
 
-    // 7. Restore valid config -> `my-ime restart` spawns a fresh PID with sebeolsik_final.
+    // 7. Restore valid config -> `xuche restart` spawns a fresh PID with sebeolsik_final.
     env.write_config(
         r#"
 layout = "sebeolsik_final"
@@ -173,10 +173,10 @@ initial_mode = "hangul"
     assert_ne!(pid1, pid2);
     assert_eq!(st2_json["layout"].as_str(), Some("sebeolsik_final"));
 
-    // 8. `my-ime stop` cleanly terminates daemon and `status` returns stopped (exit 3).
+    // 8. `xuche stop` cleanly terminates daemon and `status` returns stopped (exit 3).
     let stop = env.run(&["stop"]);
     assert!(stop.status.success());
-    assert!(String::from_utf8_lossy(&stop.stdout).contains("stopped my-ime-daemon"));
+    assert!(String::from_utf8_lossy(&stop.stdout).contains("stopped xuche-daemon"));
 
     let st3 = env.run(&["status"]);
     assert_eq!(st3.status.code(), Some(3));

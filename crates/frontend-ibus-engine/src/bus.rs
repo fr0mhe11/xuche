@@ -2,7 +2,7 @@
 //!
 //! `ibus-daemon` hosts its own private D-Bus server (not the standard desktop
 //! session bus). Resolution order:
-//! 1. `MY_IME_IBUS_ADDRESS`
+//! 1. `XUCHE_IBUS_ADDRESS`
 //! 2. `IBUS_ADDRESS`
 //! 3. `~/.config/ibus/bus/*` matched by `/etc/machine-id` + `WAYLAND_DISPLAY`/`DISPLAY`,
 //!    falling back to the most recently modified bus file.
@@ -29,7 +29,7 @@ use zbus::connection::Builder;
 use zbus::fdo::ConnectionCredentials;
 use zbus::{Connection, Message};
 
-const ENV_MY_IME_IBUS_ADDRESS: &str = "MY_IME_IBUS_ADDRESS";
+const ENV_XUCHE_IBUS_ADDRESS: &str = "XUCHE_IBUS_ADDRESS";
 const ENV_IBUS_ADDRESS: &str = "IBUS_ADDRESS";
 const MACHINE_ID_PATHS: [&str; 2] = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
 
@@ -310,7 +310,7 @@ pub async fn connect_ibus_daemon() -> Result<(Connection, WriteBatcher, String),
 
 /// Resolves the private IBus D-Bus address from the current process environment and filesystem.
 pub fn discover_ibus_address() -> Result<String, BusError> {
-    let my_ime_addr = env::var(ENV_MY_IME_IBUS_ADDRESS).ok();
+    let xuche_addr = env::var(ENV_XUCHE_IBUS_ADDRESS).ok();
     let ibus_addr = env::var(ENV_IBUS_ADDRESS).ok();
     let bus_dir = default_ibus_bus_dir();
     let machine_id = read_machine_id();
@@ -318,7 +318,7 @@ pub fn discover_ibus_address() -> Result<String, BusError> {
     let x_display = env::var("DISPLAY").ok();
 
     resolve_ibus_address(
-        my_ime_addr.as_deref(),
+        xuche_addr.as_deref(),
         ibus_addr.as_deref(),
         bus_dir.as_deref(),
         machine_id.as_deref(),
@@ -351,14 +351,14 @@ fn read_machine_id() -> Option<String> {
 
 /// Pure resolver separated for deterministic unit testing without mutating global env vars.
 pub fn resolve_ibus_address(
-    my_ime_addr: Option<&str>,
+    xuche_addr: Option<&str>,
     ibus_addr: Option<&str>,
     bus_dir: Option<&Path>,
     machine_id: Option<&str>,
     wayland_display: Option<&str>,
     x_display: Option<&str>,
 ) -> Result<String, BusError> {
-    if let Some(addr) = non_empty_trimmed(my_ime_addr) {
+    if let Some(addr) = non_empty_trimmed(xuche_addr) {
         return Ok(addr.to_string());
     }
     if let Some(addr) = non_empty_trimmed(ibus_addr) {
@@ -367,7 +367,7 @@ pub fn resolve_ibus_address(
 
     let dir = bus_dir.ok_or_else(|| {
         BusError::AddressNotFound(
-            "neither MY_IME_IBUS_ADDRESS, IBUS_ADDRESS, nor HOME is set".into(),
+            "neither XUCHE_IBUS_ADDRESS, IBUS_ADDRESS, nor HOME is set".into(),
         )
     })?;
 
@@ -531,7 +531,7 @@ mod tests {
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let unique = format!(
-            "my-ime-ibus-engine-test-{label}-{}-{}",
+            "xuche-ibus-engine-test-{label}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -566,7 +566,7 @@ IBUS_DAEMON_PID=4242
     }
 
     #[test]
-    fn env_priority_prefers_my_ime_then_ibus_then_bus_dir() {
+    fn env_priority_prefers_xuche_then_ibus_then_bus_dir() {
         let dir = make_temp_dir("priority");
         fs::write(
             dir.join("machine123-unix-wayland-0"),
@@ -576,7 +576,7 @@ IBUS_DAEMON_PID=4242
 
         assert_eq!(
             resolve_ibus_address(
-                Some("unix:path=/from/my-ime"),
+                Some("unix:path=/from/xuche"),
                 Some("unix:path=/from/ibus"),
                 Some(&dir),
                 Some("machine123"),
@@ -584,7 +584,7 @@ IBUS_DAEMON_PID=4242
                 Some(":0"),
             )
             .expect("priority 1"),
-            "unix:path=/from/my-ime"
+            "unix:path=/from/xuche"
         );
 
         assert_eq!(

@@ -1,4 +1,4 @@
-//! Process lifecycle and optional frontend supervisor helpers for `my-ime`.
+//! Process lifecycle and optional frontend supervisor helpers for `xuche`.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -36,9 +36,9 @@ impl FrontendKind {
 
     pub const fn binary_name(self) -> &'static str {
         match self {
-            Self::Wayland => "my-ime-wayland",
-            Self::Ibus => "my-ime-ibus",
-            Self::Xim => "my-ime-xim",
+            Self::Wayland => "xuche-wayland",
+            Self::Ibus => "xuche-ibus",
+            Self::Xim => "xuche-xim",
         }
     }
 
@@ -54,7 +54,7 @@ impl FrontendKind {
     }
 }
 
-/// Resolves a companion `my-ime-*` binary next to the current `my-ime` executable
+/// Resolves a companion `xuche-*` binary next to the current `xuche` executable
 /// first (works out-of-the-box from `target/release/` or `target/debug/`),
 /// falling back to `$PATH`.
 pub fn find_binary(name: &str) -> PathBuf {
@@ -69,12 +69,12 @@ pub fn find_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Resolves the `my-ime-settings` GUI executable:
-/// 1. Sibling of the running `my-ime` binary (installed bin dir)
-/// 2. Repo dev path (`<repo>/apps/settings/my-ime-settings` when running from `target/{debug,release}/`)
-/// 3. `$PATH` fallback (`my-ime-settings`)
+/// Resolves the `xuche-settings` GUI executable:
+/// 1. Sibling of the running `xuche` binary (installed bin dir)
+/// 2. Repo dev path (`<repo>/apps/settings/xuche-settings` when running from `target/{debug,release}/`)
+/// 3. `$PATH` fallback (`xuche-settings`)
 pub fn find_settings_binary() -> PathBuf {
-    const NAME: &str = "my-ime-settings";
+    const NAME: &str = "xuche-settings";
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(NAME);
@@ -162,7 +162,7 @@ pub fn start_daemon(
         return Ok(StartOutcome::AlreadyRunning(status));
     }
 
-    let bin = find_binary("my-ime-daemon");
+    let bin = find_binary("xuche-daemon");
     let mut cmd = Command::new(&bin);
     cmd.arg("--socket-dir").arg(socket_dir);
     if let Some(cfg) = config_path {
@@ -188,7 +188,7 @@ pub fn start_daemon(
     while Instant::now() < deadline {
         if let Ok(Some(exit)) = child.try_wait() {
             return Err(format!(
-                "my-ime-daemon exited early with status {exit} (run with --foreground or --log to inspect)"
+                "xuche-daemon exited early with status {exit} (run with --foreground or --log to inspect)"
             ));
         }
         if let Ok(status) = query_status_with_timeout(socket_dir, PROBE_TIMEOUT) {
@@ -198,7 +198,7 @@ pub fn start_daemon(
     }
 
     Err(format!(
-        "timed out waiting for my-ime-daemon on {}",
+        "timed out waiting for xuche-daemon on {}",
         input_socket_path(socket_dir).display()
     ))
 }
@@ -229,7 +229,7 @@ pub fn start_frontend(
         .stdout(stdout)
         .stderr(stderr);
     if let Some(log) = log_path {
-        cmd.env("MY_IME_LOG", log);
+        cmd.env("XUCHE_LOG", log);
     }
 
     let mut child = cmd
@@ -250,7 +250,7 @@ pub fn start_frontend(
     Ok(FrontendStartOutcome::Started(pid))
 }
 
-/// Returns all currently alive frontends launched by `my-ime start --frontend`.
+/// Returns all currently alive frontends launched by `xuche start --frontend`.
 pub fn running_frontends(socket_dir: &Path) -> Vec<(FrontendKind, u32)> {
     let mut active = Vec::new();
     for kind in FrontendKind::ALL {
@@ -314,7 +314,7 @@ pub fn stop_all(socket_dir: &Path) -> Result<StopReport, String> {
     };
 
     if daemon_stopped && query_status(socket_dir).is_ok() {
-        return Err("my-ime-daemon is still responding after shutdown request".to_string());
+        return Err("xuche-daemon is still responding after shutdown request".to_string());
     }
 
     Ok(StopReport {
@@ -323,12 +323,12 @@ pub fn stop_all(socket_dir: &Path) -> Result<StopReport, String> {
     })
 }
 
-/// Switches the active GNOME/IBus engine to `my-ime` and verifies via `ibus engine`.
+/// Switches the active GNOME/IBus engine to `xuche` and verifies via `ibus engine`.
 pub fn activate_ibus_engine() -> Result<String, String> {
     // Ignore harmless XWayland setxkbmap exit/stderr warnings on GNOME Wayland
     // and verify the active engine directly with `ibus engine`.
     let _ = Command::new("ibus")
-        .args(["engine", "my-ime"])
+        .args(["engine", "xuche"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -339,11 +339,11 @@ pub fn activate_ibus_engine() -> Result<String, String> {
         .output()
         .map_err(|err| format!("failed to run `ibus engine`: {err}"))?;
     let active = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if active == "my-ime" {
+    if active == "xuche" {
         Ok(active)
     } else {
         Err(format!(
-            "active IBus engine is '{active}', expected 'my-ime' (is my-ime.xml registered?)"
+            "active IBus engine is '{active}', expected 'xuche' (is xuche.xml registered?)"
         ))
     }
 }

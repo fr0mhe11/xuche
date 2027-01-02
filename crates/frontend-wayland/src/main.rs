@@ -1,4 +1,4 @@
-//! `my-ime-wayland`: Thin-client Wayland frontend supporting both
+//! `xuche-wayland`: Thin-client Wayland frontend supporting both
 //! `zwp_input_method_v2` (wlroots/Hyprland/Sway) and `zwp_input_method_v1` (KDE KWin).
 
 mod log;
@@ -44,7 +44,7 @@ use crate::v1::V1State;
 use crate::v2::V2State;
 use crate::xkb::XkbHandler;
 
-const ENV_PROTOCOL: &str = "MY_IME_WAYLAND_PROTOCOL";
+const ENV_PROTOCOL: &str = "XUCHE_WAYLAND_PROTOCOL";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtocolPreference {
@@ -124,7 +124,7 @@ impl AppState {
             ProtocolPreference::ForceV2 => {
                 if !has_v2 {
                     return Err(
-                        "MY_IME_WAYLAND_PROTOCOL=v2 requested, but compositor lacks wl_seat / zwp_input_method_manager_v2 / zwp_virtual_keyboard_manager_v1"
+                        "XUCHE_WAYLAND_PROTOCOL=v2 requested, but compositor lacks wl_seat / zwp_input_method_manager_v2 / zwp_virtual_keyboard_manager_v1"
                             .to_string(),
                     );
                 }
@@ -133,7 +133,7 @@ impl AppState {
             ProtocolPreference::ForceV1 => {
                 if !has_v1 {
                     return Err(
-                        "MY_IME_WAYLAND_PROTOCOL=v1 requested, but compositor lacks zwp_input_method_v1"
+                        "XUCHE_WAYLAND_PROTOCOL=v1 requested, but compositor lacks zwp_input_method_v1"
                             .to_string(),
                     );
                 }
@@ -224,7 +224,7 @@ impl AppState {
 
         let sensitive = self.is_sensitive();
         // Security invariant: in password/PIN/hidden-text fields, NEVER send key
-        // events to `my-ime-daemon`; treat as `KeyResponse::bypass()` and forward
+        // events to `xuche-daemon`; treat as `KeyResponse::bypass()` and forward
         // `raw_state` verbatim without starting local repeat.
         let (resp, daemon_disconnected) = resolve_key_response(sensitive, || {
             let resp = self.client.key_event(
@@ -818,7 +818,7 @@ fn run_event_loop(
 }
 
 fn main() -> ExitCode {
-    log_info!("my-ime-wayland starting");
+    log_info!("xuche-wayland starting");
 
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -861,7 +861,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    log_info!("my-ime-wayland exiting cleanly");
+    log_info!("xuche-wayland exiting cleanly");
     ExitCode::SUCCESS
 }
 
@@ -923,8 +923,8 @@ xkb_keymap {
     }
 
     #[test]
-    fn raw_state_repeated_two_is_treated_as_pressed_forwarded_verbatim_and_never_starts_local_timer()
-    {
+    fn raw_state_repeated_two_is_treated_as_pressed_forwarded_verbatim_and_never_starts_local_timer(
+    ) {
         let xkb = XkbHandler::from_keymap_str(MINIMAL_KEYMAP).expect("compile test keymap");
         let bksp_kc = 14u32;
 

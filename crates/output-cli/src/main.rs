@@ -22,7 +22,7 @@ fn parse_socket_dir() -> Result<PathBuf, String> {
                 socket_dir = PathBuf::from(val);
             }
             "--help" | "-h" => {
-                println!("Usage: my-ime-output-cli [--socket-dir <DIR>]");
+                println!("Usage: xuche-output-cli [--socket-dir <DIR>]");
                 std::process::exit(0);
             }
             other => {
@@ -60,7 +60,7 @@ fn main() -> ExitCode {
     let socket_dir = match parse_socket_dir() {
         Ok(dir) => dir,
         Err(msg) => {
-            eprintln!("my-ime-output-cli: {msg}");
+            eprintln!("xuche-output-cli: {msg}");
             return ExitCode::FAILURE;
         }
     };
@@ -69,7 +69,7 @@ fn main() -> ExitCode {
         Ok(sub) => sub,
         Err(err) => {
             eprintln!(
-                "my-ime-output-cli: failed to connect to {}: {err}",
+                "xuche-output-cli: failed to connect to {}: {err}",
                 socket_dir.display()
             );
             return ExitCode::FAILURE;
@@ -80,12 +80,13 @@ fn main() -> ExitCode {
     for item in subscriber {
         match item {
             Ok(event) => {
-                if writeln!(stdout, "{}", format_event(&event)).is_err() || stdout.flush().is_err() {
+                if writeln!(stdout, "{}", format_event(&event)).is_err() || stdout.flush().is_err()
+                {
                     break;
                 }
             }
             Err(err) => {
-                eprintln!("my-ime-output-cli: read error: {err}");
+                eprintln!("xuche-output-cli: read error: {err}");
                 return ExitCode::FAILURE;
             }
         }

@@ -2,13 +2,13 @@
 
 #include "input_context.hpp"
 
-QPlatformInputContext *MyImePlatformInputContextPlugin::create(
+QPlatformInputContext *XuchePlatformInputContextPlugin::create(
     const QString &key,
     const QStringList &paramList
 ) {
     Q_UNUSED(paramList);
-    if (key.compare(QStringLiteral("my-ime"), Qt::CaseInsensitive) == 0) {
-        return new MyImeInputContext();
+    if (key.compare(QStringLiteral("xuche"), Qt::CaseInsensitive) == 0) {
+        return new XucheInputContext();
     }
     return nullptr;
 }

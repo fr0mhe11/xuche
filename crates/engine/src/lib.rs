@@ -216,12 +216,9 @@ impl HangulEngine {
         }
 
         // 7. Physical evdev keycode (or synthetic keysym fallback) layout lookup.
-        if let Some(action) = layout::lookup(
-            self.config.layout,
-            keycode,
-            incoming_keysym,
-            modifiers,
-        ) {
+        if let Some(action) =
+            layout::lookup(self.config.layout, keycode, incoming_keysym, modifiers)
+        {
             let had_preedit = !self.composition.is_empty();
             let commit = self.composition.feed(action, self.rules());
             if matches!(action, KeyAction::Literal(_)) {
@@ -1007,7 +1004,11 @@ mod tests {
 
         // With CapsLock ON and Shift ON, XKB sends 'r' with SHIFT|CAPS_LOCK; should type ㄲ
         eng.flush();
-        let r3 = press(&mut eng, b'r' as u32, Modifiers::SHIFT | Modifiers::CAPS_LOCK);
+        let r3 = press(
+            &mut eng,
+            b'r' as u32,
+            Modifiers::SHIFT | Modifiers::CAPS_LOCK,
+        );
         assert_eq!(r3.preedit.as_deref(), Some("ㄲ"));
     }
 
@@ -1135,7 +1136,12 @@ mod tests {
         HangulEngine::with_mode(cfg, InputMode::Hangul)
     }
 
-    fn press_hw(engine: &mut HangulEngine, keycode: u32, keysym: u32, mods: Modifiers) -> KeyResponse {
+    fn press_hw(
+        engine: &mut HangulEngine,
+        keycode: u32,
+        keysym: u32,
+        mods: Modifiers,
+    ) -> KeyResponse {
         engine.process_key(keycode, keysym, mods, true)
     }
 
@@ -1148,7 +1154,10 @@ mod tests {
                 Modifiers::empty()
             };
             let resp = press_hw(engine, kc, 0, mods);
-            assert!(resp.handled, "expected evdev keycode {kc} (shift={shifted}) to be handled");
+            assert!(
+                resp.handled,
+                "expected evdev keycode {kc} (shift={shifted}) to be handled"
+            );
             if let Some(c) = resp.commit {
                 out.push_str(&c);
             }
@@ -1185,9 +1194,24 @@ mod tests {
         assert_eq!(hello, "안녕하세요");
 
         // 한(m f s) + ㅏ(f): 3-bulsik does NOT steal jongseong into next choseong.
-        assert_eq!(press_hw(&mut eng, KEY_M, 0, Modifiers::empty()).preedit.as_deref(), Some("ㅎ"));
-        assert_eq!(press_hw(&mut eng, KEY_F, 0, Modifiers::empty()).preedit.as_deref(), Some("하"));
-        assert_eq!(press_hw(&mut eng, KEY_S, 0, Modifiers::empty()).preedit.as_deref(), Some("한"));
+        assert_eq!(
+            press_hw(&mut eng, KEY_M, 0, Modifiers::empty())
+                .preedit
+                .as_deref(),
+            Some("ㅎ")
+        );
+        assert_eq!(
+            press_hw(&mut eng, KEY_F, 0, Modifiers::empty())
+                .preedit
+                .as_deref(),
+            Some("하")
+        );
+        assert_eq!(
+            press_hw(&mut eng, KEY_S, 0, Modifiers::empty())
+                .preedit
+                .as_deref(),
+            Some("한")
+        );
         let r = press_hw(&mut eng, KEY_F, 0, Modifiers::empty());
         assert_eq!(r.commit.as_deref(), Some("한"));
         assert_eq!(r.preedit.as_deref(), Some("ㅏ"));
@@ -1444,7 +1468,12 @@ mod tests {
             KeyResponse::commit_only("\"".into())
         );
         // Unshifted KEY_APOSTROPHE -> ㅌ, KEY_F -> ㅏ => 타
-        press_hw(&mut uk_eng, KEY_APOSTROPHE, b'\'' as u32, Modifiers::empty());
+        press_hw(
+            &mut uk_eng,
+            KEY_APOSTROPHE,
+            b'\'' as u32,
+            Modifiers::empty(),
+        );
         press_hw(&mut uk_eng, KEY_F, b'f' as u32, Modifiers::empty());
         assert_eq!(uk_eng.flush().commit.as_deref(), Some("타"));
 
@@ -1493,7 +1522,9 @@ mod tests {
         // Flexible order (true): ㅏ + ㄱ -> 가
         let mut flex = sebeolsik_engine(config::HangulLayout::Sebeolsik390, true);
         assert_eq!(
-            press_hw(&mut flex, KEY_F, 0, Modifiers::empty()).preedit.as_deref(),
+            press_hw(&mut flex, KEY_F, 0, Modifiers::empty())
+                .preedit
+                .as_deref(),
             Some("ㅏ")
         );
         let r = press_hw(&mut flex, KEY_K, 0, Modifiers::empty());
@@ -1532,11 +1563,15 @@ mod tests {
         press_hw(&mut flex, KEY_X, 0, Modifiers::empty());
         assert_eq!(flex.preedit(), "ㄱㄱ");
         assert_eq!(
-            press(&mut flex, keysym::BACKSPACE, Modifiers::empty()).preedit.as_deref(),
+            press(&mut flex, keysym::BACKSPACE, Modifiers::empty())
+                .preedit
+                .as_deref(),
             Some("ㄱ")
         );
         assert_eq!(
-            press(&mut flex, keysym::BACKSPACE, Modifiers::empty()).preedit.as_deref(),
+            press(&mut flex, keysym::BACKSPACE, Modifiers::empty())
+                .preedit
+                .as_deref(),
             Some("")
         );
     }

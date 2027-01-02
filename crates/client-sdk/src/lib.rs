@@ -1,4 +1,4 @@
-//! Pure-`std` thin-client SDK for `my-ime` frontends and output receivers.
+//! Pure-`std` thin-client SDK for `xuche` frontends and output receivers.
 
 pub mod control;
 pub mod input;

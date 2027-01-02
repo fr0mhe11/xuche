@@ -204,7 +204,7 @@ fn cleanup_stale_socket(path: &Path) -> Result<(), DaemonError> {
 fn remove_if_exists(path: &Path) {
     if let Err(err) = fs::remove_file(path) {
         if err.kind() != ErrorKind::NotFound {
-            eprintln!("my-ime-daemon: failed to remove {}: {err}", path.display());
+            eprintln!("xuche-daemon: failed to remove {}: {err}", path.display());
         }
     }
 }
@@ -239,7 +239,7 @@ async fn accept_loop(
                         tasks.spawn(handle_input_connection(stream, mgr, tx, cfg_path, shut_tx, rx));
                     }
                     Err(err) => {
-                        eprintln!("my-ime-daemon: input.sock accept error: {err}");
+                        eprintln!("xuche-daemon: input.sock accept error: {err}");
                     }
                 }
             }
@@ -251,7 +251,7 @@ async fn accept_loop(
                         tasks.spawn(handle_event_subscriber(stream, event_rx, rx));
                     }
                     Err(err) => {
-                        eprintln!("my-ime-daemon: events.sock accept error: {err}");
+                        eprintln!("xuche-daemon: events.sock accept error: {err}");
                     }
                 }
             }
@@ -303,9 +303,10 @@ async fn handle_input_connection(
         let (response, events) = match decode_ndjson::<InputRequest>(&line) {
             Ok(InputRequest::Status) => match manager.lock() {
                 Ok(mgr) => (
-                    InputResponse::Status(
-                        mgr.status(std::process::id(), config_path_string(config_path.as_deref())),
-                    ),
+                    InputResponse::Status(mgr.status(
+                        std::process::id(),
+                        config_path_string(config_path.as_deref()),
+                    )),
                     Vec::new(),
                 ),
                 Err(_) => (

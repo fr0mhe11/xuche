@@ -1,6 +1,6 @@
 //! Standard Linux evdev hardware keycodes (`<linux/input-event-codes.h>`).
 //!
-//! All `my-ime` frontends normalize hardware scancodes to raw Linux evdev
+//! All `xuche` frontends normalize hardware scancodes to raw Linux evdev
 //! keycodes (without X11/XKB's `+ 8` offset) before sending
 //! `InputRequest::KeyEvent`. Synthetic callers may send `0`, in which case the
 //! engine falls back to US-QWERTY ASCII `keysym` mapping.

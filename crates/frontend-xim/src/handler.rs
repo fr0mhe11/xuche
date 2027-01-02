@@ -199,9 +199,10 @@ impl XimHandler {
             .and_then(|win| transport.translate_to_root(win, spot.x, spot.y))
             .unwrap_or((spot.x, spot.y));
         if let Some(session) = self.sessions.get_mut(&ic.key) {
-            let _ = session
-                .client
-                .set_cursor_rect(i32::from(root_x), i32::from(root_y), 0, line_space);
+            let _ =
+                session
+                    .client
+                    .set_cursor_rect(i32::from(root_x), i32::from(root_y), 0, line_space);
         }
     }
 
@@ -468,7 +469,10 @@ impl<C: Connection> XimCallback<C> for XimHandler {
         ic: &IcInfo,
         xev: &KeyPressEvent,
     ) -> Result<(), TransportError> {
-        if !matches!(xev.response_type & 0x7f, KEY_PRESS_EVENT | KEY_RELEASE_EVENT) {
+        if !matches!(
+            xev.response_type & 0x7f,
+            KEY_PRESS_EVENT | KEY_RELEASE_EVENT
+        ) {
             return Ok(());
         }
         let is_release = (xev.response_type & 0x7f) == KEY_RELEASE_EVENT;

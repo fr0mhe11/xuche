@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entrypoint for the GTK4 + Libadwaita `my-ime-settings` GUI."""
+"""Entrypoint for the GTK4 + Libadwaita `xuche-settings` GUI."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import sys
 
 
 def main() -> int:
-    # Resolve symlinks so `~/.local/bin/my-ime-settings` finds sibling `my_ime_settings/`.
+    # Resolve symlinks so `~/.local/bin/xuche-settings` finds sibling `xuche_settings/`.
     script_path = Path(os.path.realpath(__file__))
     app_dir = str(script_path.parent)
     if app_dir not in sys.path:
         sys.path.insert(0, app_dir)
 
-    from my_ime_settings.app import run_app
+    from xuche_settings.app import run_app
 
     return run_app(sys.argv, script_path=script_path)
 

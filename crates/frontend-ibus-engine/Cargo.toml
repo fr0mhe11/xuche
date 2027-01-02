@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "my-ime-ibus-engine"
+name = "xuche-ibus-engine"
 path = "src/main.rs"
 
 [dependencies]

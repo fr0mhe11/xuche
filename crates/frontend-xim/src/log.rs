@@ -1,5 +1,5 @@
-//! Lightweight logger controlled by `MY_IME_LOG` (default `/tmp/my-ime-xim.log` or `stderr`)
-//! and `MY_IME_DEBUG` (`1`/`true`/`yes`/`debug` enables XIM wire/lifecycle trace logging).
+//! Lightweight logger controlled by `XUCHE_LOG` (default `/tmp/xuche-xim.log` or `stderr`)
+//! and `XUCHE_DEBUG` (`1`/`true`/`yes`/`debug` enables XIM wire/lifecycle trace logging).
 
 use std::env;
 use std::fs::{File, OpenOptions};
@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-const DEFAULT_LOG_PATH: &str = "/tmp/my-ime-xim.log";
+const DEFAULT_LOG_PATH: &str = "/tmp/xuche-xim.log";
 
 enum LogSink {
     File(File),
@@ -27,7 +27,7 @@ fn parse_debug_flag(value: &str) -> bool {
 
 pub fn is_debug_enabled() -> bool {
     *DEBUG_ENABLED.get_or_init(|| {
-        env::var("MY_IME_DEBUG")
+        env::var("XUCHE_DEBUG")
             .ok()
             .is_some_and(|val| parse_debug_flag(&val))
     })
@@ -39,7 +39,7 @@ fn elapsed_ms() -> u128 {
 
 fn sink() -> &'static Mutex<LogSink> {
     SINK.get_or_init(|| {
-        let target = env::var("MY_IME_LOG").unwrap_or_else(|_| DEFAULT_LOG_PATH.to_string());
+        let target = env::var("XUCHE_LOG").unwrap_or_else(|_| DEFAULT_LOG_PATH.to_string());
         if target.is_empty() || target.eq_ignore_ascii_case("stderr") {
             return Mutex::new(LogSink::Stderr);
         }
@@ -48,7 +48,7 @@ fn sink() -> &'static Mutex<LogSink> {
             Err(err) => {
                 let _ = writeln!(
                     io::stderr(),
-                    "my-ime-xim: cannot open log file {target} ({err}), falling back to stderr"
+                    "xuche-xim: cannot open log file {target} ({err}), falling back to stderr"
                 );
                 Mutex::new(LogSink::Stderr)
             }

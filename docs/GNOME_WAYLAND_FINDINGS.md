@@ -6,11 +6,11 @@
 
 ## 1. Executive Summary
 
-| Symptom | Affected Upstream IMEs | Root Cause | Verified Solution in `my-ime` |
+| Symptom | Affected Upstream IMEs | Root Cause | Verified Solution in `xuche` |
 |---|---|---|---|
-| **1. `ㄱㄱ` shows only `ㄱ` until `Space` is pressed** (Chromium / Electron) | `fcitx5`, `ibus-hangul`, `my-ime` (pre-fix) | Mutter coalesces `Commit("ㄱ") + UpdatePreedit("ㄱ")` inside one `ProcessKeyEvent` into **1** `zwp_text_input_v3.done()`; Chromium/Electron (`ZwpTextInputWrapperV3`) drops the identical 2nd `"ㄱ"` | Defer identical `UpdatePreedit` past `ProcessKeyEvent` return; flush on client `SetSurroundingText`/`SetCursorLocation` ack (**1–4ms**, 16ms fallback) → splits into **2 `done()`** frames |
-| **2. Address/search bar flicker on `ㄱㄴㄷ`, `ㄱㄱ`, & `Space`** (Flatpak Zen / Firefox) | `my-ime` (debug / unbatched), occasionally `ibus-hangul`; **not** `fcitx5` | Four compounding causes: (a) 2 separate `sendmsg` syscalls (`p50=46µs, max=289µs`) racing Mutter's `done_idle_cb` (`G_PRIORITY_DEFAULT_IDLE=200`), (b) `zbus` default `spawn = true` reordering lifecycle/key calls, (c) `spawn_blocking` thread-hop jitter (`p50=131µs, max=3.77ms`), (d) missing `ActiveSurroundingText` property causing 100% of `ㄱㄱ` deferred preedits to hit the 16ms `FallbackTimer` | Serial-tagged `WriteBatcher` (`BatchingWriteHalf`, 1 `sendmsg`, 0µs gap) + `#[interface(spawn = false)]` FIFO dispatch + direct `InputClient` on `current_thread` (no `spawn_blocking`) + `ActiveSurroundingText = true` / `RequireSurroundingText` + `CommitText` before `UpdatePreeditText("", 0, false, 0)` without trailing `HidePreeditText` |
-| **3. Holding `BackSpace` on `"ㅌㅌㅌㅌㅌ가"` stalls after `ㅏ → ㄱ`** | `fcitx5`, `my-ime` (pre-fix) | Once `ProcessKeyEvent` transitions `handled: true → false` mid-hold, Mutter drops remaining compositor-driven repeat ticks instead of forwarding via `wl_keyboard` | `ConsumedRepeatTracker` detects `handled: true → false` repeat ticks and emits balanced `ForwardKeyEvent(PRESS)` + `ForwardKeyEvent(RELEASE)` (raw evdev keycode + `IBUS_FORWARD_MASK` loop guard) |
+| **1. `ㄱㄱ` shows only `ㄱ` until `Space` is pressed** (Chromium / Electron) | `fcitx5`, `ibus-hangul`, `xuche` (pre-fix) | Mutter coalesces `Commit("ㄱ") + UpdatePreedit("ㄱ")` inside one `ProcessKeyEvent` into **1** `zwp_text_input_v3.done()`; Chromium/Electron (`ZwpTextInputWrapperV3`) drops the identical 2nd `"ㄱ"` | Defer identical `UpdatePreedit` past `ProcessKeyEvent` return; flush on client `SetSurroundingText`/`SetCursorLocation` ack (**1–4ms**, 16ms fallback) → splits into **2 `done()`** frames |
+| **2. Address/search bar flicker on `ㄱㄴㄷ`, `ㄱㄱ`, & `Space`** (Flatpak Zen / Firefox) | `xuche` (debug / unbatched), occasionally `ibus-hangul`; **not** `fcitx5` | Four compounding causes: (a) 2 separate `sendmsg` syscalls (`p50=46µs, max=289µs`) racing Mutter's `done_idle_cb` (`G_PRIORITY_DEFAULT_IDLE=200`), (b) `zbus` default `spawn = true` reordering lifecycle/key calls, (c) `spawn_blocking` thread-hop jitter (`p50=131µs, max=3.77ms`), (d) missing `ActiveSurroundingText` property causing 100% of `ㄱㄱ` deferred preedits to hit the 16ms `FallbackTimer` | Serial-tagged `WriteBatcher` (`BatchingWriteHalf`, 1 `sendmsg`, 0µs gap) + `#[interface(spawn = false)]` FIFO dispatch + direct `InputClient` on `current_thread` (no `spawn_blocking`) + `ActiveSurroundingText = true` / `RequireSurroundingText` + `CommitText` before `UpdatePreeditText("", 0, false, 0)` without trailing `HidePreeditText` |
+| **3. Holding `BackSpace` on `"ㅌㅌㅌㅌㅌ가"` stalls after `ㅏ → ㄱ`** | `fcitx5`, `xuche` (pre-fix) | Once `ProcessKeyEvent` transitions `handled: true → false` mid-hold, Mutter drops remaining compositor-driven repeat ticks instead of forwarding via `wl_keyboard` | `ConsumedRepeatTracker` detects `handled: true → false` repeat ticks and emits balanced `ForwardKeyEvent(PRESS)` + `ForwardKeyEvent(RELEASE)` (raw evdev keycode + `IBUS_FORWARD_MASK` loop guard) |
 
 ---
 
@@ -61,7 +61,7 @@ Scope strictly to `commit.is_some() && prev_preedit == Some(new_preedit)` (`!new
    - Chromium/Electron commits `"ㄱ"`, clears its preedit to `""`, and sends `set_surrounding_text` / `set_cursor_rectangle` + `commit()` back to Mutter.
 2. Store the pre-serialized `UpdatePreedit(text, char_len, true, IBUS_ENGINE_PREEDIT_COMMIT)` as `DeferredPreedit` with a monotonic generation counter.
 3. Flush it immediately on the engine's **`SetSurroundingText`** or **`SetCursorLocation`** callback:
-   - Measured live in `MY_IME_DEBUG=1` traces: **`SetSurroundingText` fires in 1–4ms** (even during 30ms key-hold repeats, flushing every single tick cleanly).
+   - Measured live in `XUCHE_DEBUG=1` traces: **`SetSurroundingText` fires in 1–4ms** (even during 30ms key-hold repeats, flushing every single tick cleanly).
    - Mutter flushes **`done #2`** (`preedit_string("ㄱ", 3, 3) + done`) against a clean empty preedit → Chromium/Electron renders `ㄱㄱ` immediately.
 4. Keep a bounded **16ms (1-frame)** async tokio fallback (`DEFERRED_PREEDIT_FALLBACK`) for clients that do not emit surrounding/cursor updates (e.g. `caps=0x9` terminals).
 5. **Lifecycle edge cases handled:**
@@ -86,12 +86,12 @@ Scope strictly to `commit.is_some() && prev_preedit == Some(new_preedit)` (`!new
 |---|---|---|---|---|
 | `fcitx5` | **26µs** (`Commit → UpdatePreedit`) | **17µs** (`Commit → UpdatePreedit("", false, 0)`) | No | None |
 | `ibus-hangul` | **12µs** (`UpdatePreedit("") → Commit → UpdatePreedit`) | **205µs** (`Commit → UpdatePreedit("", false, 0)`) | No | Occasional on `Space` |
-| `my-ime` (debug, per-signal `.await`) | **219µs** | **288µs** (+ extra `HidePreeditText`) | Yes | Noticeable vanish/reflow |
-| `my-ime` (release, pre-marshaled, 2 `sendmsg`) | **46µs p50** (12–289µs tail) | **14–45µs** | No | Very occasional on load / `ㄱㄱ` 17ms fallback |
-| **`my-ime` (release, `WriteBatcher` 1 `sendmsg` + `spawn=false` + direct IPC + `ActiveSurroundingText`)** | **0µs** (1 atomic `sendmsg`) | **0µs** (1 atomic `sendmsg`) | No | **Minimal (bounded only by upstream `ibus-daemon` 2nd-hop GDBus relay)** |
+| `xuche` (debug, per-signal `.await`) | **219µs** | **288µs** (+ extra `HidePreeditText`) | Yes | Noticeable vanish/reflow |
+| `xuche` (release, pre-marshaled, 2 `sendmsg`) | **46µs p50** (12–289µs tail) | **14–45µs** | No | Very occasional on load / `ㄱㄱ` 17ms fallback |
+| **`xuche` (release, `WriteBatcher` 1 `sendmsg` + `spawn=false` + direct IPC + `ActiveSurroundingText`)** | **0µs** (1 atomic `sendmsg`) | **0µs** (1 atomic `sendmsg`) | No | **Minimal (bounded only by upstream `ibus-daemon` 2nd-hop GDBus relay)** |
 
 ### Deep Root-Cause Analysis of Residual Occasional Flicker
-Disassembly of `/usr/lib64/libmutter-51.so.0` and `/usr/bin/ibus-daemon` plus live `MY_IME_DEBUG=1` session logs (23,918 lines) revealed **four** engine-side causes and **one** upstream architectural ceiling:
+Disassembly of `/usr/lib64/libmutter-51.so.0` and `/usr/bin/ibus-daemon` plus live `XUCHE_DEBUG=1` session logs (23,918 lines) revealed **four** engine-side causes and **one** upstream architectural ceiling:
 
 1. **Two-`sendmsg` split racing Mutter's `done_idle_cb` (`G_PRIORITY_DEFAULT_IDLE = 200`):**
    - Mutter 51 coalesces `commit` + `set_preedit_text` via `done_idle_cb` (priority `200`), while `gnome-shell` dispatches incoming GDBus signals at priority `0`.
@@ -133,7 +133,7 @@ Disassembly of `/usr/lib64/libmutter-51.so.0` and `/usr/bin/ibus-daemon` plus li
        [3870350.443] done(37)                     # done #2 (same serial!)
        [3870352.772] wl_keyboard.key(57, 1)       # Space press (52x Space median: +2.10ms)
        ```
-     - **Definitive diagnosis:** This 9.3% split is **100% caused by `ibus-daemon`'s 2-signal `g_dbus_connection_emit_signal()` relay racing Mutter's `done_idle_cb`** (NOT Zen VSync, NOT `my-ime-daemon`, and NOT `my-ime-ibus-engine`'s `sendmsg` gap, which is already 0µs).
+     - **Definitive diagnosis:** This 9.3% split is **100% caused by `ibus-daemon`'s 2-signal `g_dbus_connection_emit_signal()` relay racing Mutter's `done_idle_cb`** (NOT Zen VSync, NOT `xuche-daemon`, and NOT `xuche-ibus-engine`'s `sendmsg` gap, which is already 0µs).
      - Eliminating that final ~9% floor is impossible inside an `ibus-daemon` engine plugin (even C `ibus-hangul` hits it); it can only be removed by bypassing `ibus-daemon` (e.g., direct `org.freedesktop.IBus` portal + `WriteBatcher`, or upstream GNOME Shell adopting `EffectivePostProcessKeyEvent` / `zwp_input_method_v2`).
 
 ### Verified Fix
@@ -143,7 +143,7 @@ Disassembly of `/usr/lib64/libmutter-51.so.0` and `/usr/bin/ibus-daemon` plus li
 4. Expose `ActiveSurroundingText` (`true`), `FocusId` (`false`), `RequireSurroundingText` (emitted on `Enable`), and `ContentType` (`(uu)` write-only property) matching `/usr/bin/ibus-daemon`.
 5. For normal syllable transitions (`ㄱ → ㄴ`) and flushes (`Space`/`BackSpace`), send `CommitText` first, then `UpdatePreeditText` (clear uses `mode = IBUS_ENGINE_PREEDIT_CLEAR (0)`, **no** trailing `HidePreeditText` during `ProcessKeyEvent`).
 6. Keep `HidePreeditText` strictly for lifecycle silent resets (`Reset`, `FocusOut`, `Disable`) and fail-open clears.
-7. Always benchmark and run the **release** binary (`target/release/my-ime-ibus-engine`).
+7. Always benchmark and run the **release** binary (`target/release/xuche-ibus-engine`).
 
 ---
 
@@ -167,9 +167,9 @@ When `"ㅌㅌㅌㅌㅌ가"` (`가` composing) is active and `BackSpace` is held:
 
 ## 6. Architecture & Additional Findings
 
-- **GNOME isolation:** All three GNOME/Mutter workarounds live strictly inside `crates/frontend-ibus-engine`. `crates/frontend-ibus` (non-GNOME standalone IBus server) only received safe `last_preedit` tracking and `MY_IME_DEBUG` tracing; `crates/engine` and `crates/daemon` required **zero changes**.
-- **Layout field (`"default"`):** Setting `IBusEngineDesc` layout to `"default"` (matching `ibus-hangul`) avoids harmless XWayland `setxkbmap` warnings when activating `my-ime` on Wayland.
-- **Opt-in tracing (`MY_IME_DEBUG=1`):** Zero-overhead tracing (`MY_IME_LOG=stderr` or file path) with monotonic `+ms` timestamps, microsecond `dt`, action/deferred summaries, and automatic redaction for `PASSWORD(8)`/`PIN(9)` fields.
+- **GNOME isolation:** All three GNOME/Mutter workarounds live strictly inside `crates/frontend-ibus-engine`. `crates/frontend-ibus` (non-GNOME standalone IBus server) only received safe `last_preedit` tracking and `XUCHE_DEBUG` tracing; `crates/engine` and `crates/daemon` required **zero changes**.
+- **Layout field (`"default"`):** Setting `IBusEngineDesc` layout to `"default"` (matching `ibus-hangul`) avoids harmless XWayland `setxkbmap` warnings when activating `xuche` on Wayland.
+- **Opt-in tracing (`XUCHE_DEBUG=1`):** Zero-overhead tracing (`XUCHE_LOG=stderr` or file path) with monotonic `+ms` timestamps, microsecond `dt`, action/deferred summaries, and automatic redaction for `PASSWORD(8)`/`PIN(9)` fields.
 
 ---
 
@@ -177,16 +177,16 @@ When `"ㅌㅌㅌㅌㅌ가"` (`가` composing) is active and `BackSpace` is held:
 
 ### 7.1 Why `mode_scope = "per_context"` Does Not Isolate Windows on GNOME Wayland
 - `inputMethod.js` creates **one single `IBus.InputContext` (`'gnome-shell'`)** shared across every Wayland `zwp_text_input_v3` client (GTK4, Qt6 `wayland`, Chromium, Electron, Firefox/Zen, Flatpak).
-- `ibus-daemon` routes all of them through one `/org/freedesktop/IBus/Engine/1` → one `InputClient` (`ContextId`) in `my-ime-daemon`, so toggling Hangul/Latin in one window changes it for all Wayland windows.
+- `ibus-daemon` routes all of them through one `/org/freedesktop/IBus/Engine/1` → one `InputClient` (`ContextId`) in `xuche-daemon`, so toggling Hangul/Latin in one window changes it for all Wayland windows.
 - Even enabling `FocusId = true` (`FocusInId`/`FocusOutId`) only separates direct-IBus / XWayland clients (`GTK_IM_MODULE=ibus` / `QT_IM_MODULE=ibus`), not native Wayland `zwp_text_input_v3` apps. (Similarly, `frontend-wayland` via `zwp_input_method_v1`/`v2` receives no app/window ID from the Wayland protocol itself.)
-- **Current recommendation:** Keep `mode_scope = "global"` on GNOME Wayland (note: GNOME's built-in `org.gnome.desktop.input-sources per-window` switches GNOME input sources, which does not apply when `my-ime` handles both English and Hangul internally as a single source). `my-ime-settings` locks `Mode Scope` to `Global` on GNOME Wayland.
+- **Current recommendation:** Keep `mode_scope = "global"` on GNOME Wayland (note: GNOME's built-in `org.gnome.desktop.input-sources per-window` switches GNOME input sources, which does not apply when `xuche` handles both English and Hangul internally as a single source). `xuche-settings` locks `Mode Scope` to `Global` on GNOME Wayland.
 
 ### 7.2 Upstream Qt6 Wayland (`QWaylandTextInputv3`) Focus-Out Preedit Ghost
 - **Observed Symptom (FeatherPad / Qt6):** Leaving a Qt6 Wayland window mid-composition (`"ㅁ"` underlined), switching to Latin in another window, and returning to type Latin leaves `"ㅁ"` permanently underlined with no I-beam caret while new Latin text appends right after it (`_ㅁ_sadasdasdsad`).
-- **Root Cause:** GNOME Shell's `vfunc_focus_out()` sets `this._currentFocus = null` before calling IBus `Reset`/`FocusOut`, so no IBus engine can deliver post-leave signals; Qt6's `QWaylandTextInputv3` fails to commit/clear `QPlainTextEdit`'s `preeditArea` on `zwp_text_input_v3.leave`/`disable`. Wire comparison against `/tmp/ibus-wire-hangul.log` confirmed `my-ime-ibus-engine` emits the exact same IBus signals as `ibus-hangul` (`UpdatePreeditText(..., mode=1)` + silent `Reset`/`FocusOut`).
+- **Root Cause:** GNOME Shell's `vfunc_focus_out()` sets `this._currentFocus = null` before calling IBus `Reset`/`FocusOut`, so no IBus engine can deliver post-leave signals; Qt6's `QWaylandTextInputv3` fails to commit/clear `QPlainTextEdit`'s `preeditArea` on `zwp_text_input_v3.leave`/`disable`. Wire comparison against `/tmp/ibus-wire-hangul.log` confirmed `xuche-ibus-engine` emits the exact same IBus signals as `ibus-hangul` (`UpdatePreeditText(..., mode=1)` + silent `Reset`/`FocusOut`).
 - **Workaround (Qt6 only):** Launching with `QT_IM_MODULES=ibus` routes through `QIBusPlatformInputContext`, which properly commits/clears preedit on focus-out.
 
 ### 7.3 Deferred Future Work: True Per-Application Mode via Optional Compositor Bridge
-- **GNOME Wayland:** Build a minimal optional GNOME Shell Extension listening to `global.display`'s `notify::focus-window` and sending the focused window's `wm_class` / window ID to `my-ime-daemon` over IPC (plus daemon `ActiveAppChanged` / app-scoped mode tracking). Works uniformly across GTK4, Qt6, Chromium, Electron, and Flatpak without setting `GTK_IM_MODULE`/`QT_IM_MODULE` env vars.
+- **GNOME Wayland:** Build a minimal optional GNOME Shell Extension listening to `global.display`'s `notify::focus-window` and sending the focused window's `wm_class` / window ID to `xuche-daemon` over IPC (plus daemon `ActiveAppChanged` / app-scoped mode tracking). Works uniformly across GTK4, Qt6, Chromium, Electron, and Flatpak without setting `GTK_IM_MODULE`/`QT_IM_MODULE` env vars.
 - **Trade-off to keep in mind:** GNOME Shell extensions require `metadata.json` version bumps every 6 months per GNOME release (the same maintenance burden behind `kimpanel`), so this should remain strictly optional with graceful fallback to `Global` mode.
 - **Non-GNOME Wayland (`frontend-wayland`):** Same daemon-side app-focus IPC can later accept focused `app_id` from compositor-specific bridges (Hyprland IPC, Sway IPC, KWin script).

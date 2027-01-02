@@ -223,7 +223,7 @@ def format_key_binding(keysym: int, modifiers: int) -> str:
 
 
 def parse_key_binding(raw: str) -> tuple[int, int]:
-    """Parses a `my-ime` key binding string into `(keysym, modifiers)`."""
+    """Parses a `xuche` key binding string into `(keysym, modifiers)`."""
     trimmed = raw.strip()
     if not trimmed:
         raise ConfigError(f"invalid key binding '{raw}'")
@@ -283,7 +283,7 @@ def gdk_event_to_binding(
     altgr: bool = False,
     level5: bool = False,
 ) -> Optional[str]:
-    """Converts a GTK4 keyval + modifier flags into a canonical `my-ime` key binding."""
+    """Converts a GTK4 keyval + modifier flags into a canonical `xuche` key binding."""
     if keyval <= 0 or keyval in (KEYSYM_CAPS_LOCK, KEYSYM_SHIFT_LOCK):
         return None
 

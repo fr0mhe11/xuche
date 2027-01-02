@@ -1,4 +1,4 @@
-//! `my-ime-ibus`: Pure Thin-Client IBus D-Bus frontend communicating with `my-ime-daemon`
+//! `xuche-ibus`: Pure Thin-Client IBus D-Bus frontend communicating with `xuche-daemon`
 //! exclusively through `client-sdk::InputClient`.
 
 mod context;
@@ -19,7 +19,7 @@ use crate::portal::{IBusPortal, IBusService};
 
 const IBUS_OBJECT_PATH: &str = "/org/freedesktop/IBus";
 const DEFAULT_BUS_NAMES: [&str; 2] = ["org.freedesktop.portal.IBus", "org.freedesktop.IBus"];
-const ENV_BUS_NAME: &str = "MY_IME_IBUS_BUS_NAME";
+const ENV_BUS_NAME: &str = "XUCHE_IBUS_BUS_NAME";
 
 fn resolve_bus_names() -> Vec<String> {
     if let Ok(custom) = env::var(ENV_BUS_NAME) {
@@ -33,7 +33,7 @@ fn resolve_bus_names() -> Vec<String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    log_info!("my-ime-ibus starting");
+    log_info!("xuche-ibus starting");
 
     let conn = match Connection::session().await {
         Ok(c) => c,
@@ -77,12 +77,12 @@ async fn main() -> ExitCode {
     }
 
     log_info!(
-        "my-ime-ibus ready on {IBUS_OBJECT_PATH} (names: {})",
+        "xuche-ibus ready on {IBUS_OBJECT_PATH} (names: {})",
         bus_names.join(", ")
     );
 
     wait_for_shutdown_signal().await;
-    log_info!("my-ime-ibus shutting down");
+    log_info!("xuche-ibus shutting down");
     ExitCode::SUCCESS
 }
 

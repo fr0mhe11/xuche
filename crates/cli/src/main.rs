@@ -1,4 +1,4 @@
-//! Unified management CLI (`my-ime`) for daemon lifecycle, hot-reload, diagnostics, and watching.
+//! Unified management CLI (`xuche`) for daemon lifecycle, hot-reload, diagnostics, and watching.
 
 mod check;
 mod process;
@@ -148,7 +148,7 @@ where
         Some("check") => CommandKind::Check,
         Some("watch") => CommandKind::Watch,
         Some("settings") => CommandKind::Settings,
-        Some(other) => return Err(format!("unknown subcommand: {other} (try `my-ime --help`)")),
+        Some(other) => return Err(format!("unknown subcommand: {other} (try `xuche --help`)")),
     };
 
     Ok(ParsedArgs {
@@ -163,17 +163,17 @@ where
 fn print_help() {
     println!(
         "\
-Usage: my-ime [GLOBAL OPTIONS] <COMMAND> [OPTIONS]
+Usage: xuche [GLOBAL OPTIONS] <COMMAND> [OPTIONS]
 
 Commands:
-  start      Start my-ime-daemon (and optional frontends / IBus activation)
-  stop       Stop managed frontends and my-ime-daemon gracefully
-  restart    Restart my-ime-daemon (preserving running managed frontends)
+  start      Start xuche-daemon (and optional frontends / IBus activation)
+  stop       Stop managed frontends and xuche-daemon gracefully
+  restart    Restart xuche-daemon (preserving running managed frontends)
   status     Show live daemon PID, layout, mode, and managed frontends
   reload     Hot-reload config.toml across all active input contexts
   check      Run config, daemon, engine smoke, and desktop environment checks
   watch      Stream live OutputEvent updates from events.sock
-  settings   Launch the GTK4 / Libadwaita settings GUI (my-ime-settings)
+  settings   Launch the GTK4 / Libadwaita settings GUI (xuche-settings)
   help       Print this help message
 
 Global options:
@@ -181,9 +181,9 @@ Global options:
   --config <FILE>          Override config.toml path
 
 Start/Restart options:
-  --foreground, -f         Run my-ime-daemon in the foreground (start only)
+  --foreground, -f         Run xuche-daemon in the foreground (start only)
   --log <FILE>             Append daemon/frontend stdout+stderr to <FILE>
-  --activate-ibus          Switch GNOME/IBus engine to `my-ime` after start
+  --activate-ibus          Switch GNOME/IBus engine to `xuche` after start
   --frontend <NAME[,...]>  Launch & track non-GNOME frontend(s): wayland, ibus, xim
 
 Status options:
@@ -235,7 +235,7 @@ fn run_start(
     frontends: &[FrontendKind],
 ) -> ExitCode {
     if foreground && (!frontends.is_empty() || activate_ibus) {
-        eprintln!("my-ime: --foreground cannot be combined with --frontend or --activate-ibus");
+        eprintln!("xuche: --foreground cannot be combined with --frontend or --activate-ibus");
         return ExitCode::FAILURE;
     }
 
@@ -245,18 +245,18 @@ fn run_start(
         }
         Ok(StartOutcome::AlreadyRunning(status)) => {
             println!(
-                "my-ime-daemon is already running (pid={}, layout={})",
+                "xuche-daemon is already running (pid={}, layout={})",
                 status.pid, status.layout
             );
         }
         Ok(StartOutcome::Started(status)) => {
             println!(
-                "started my-ime-daemon (pid={}, layout={})",
+                "started xuche-daemon (pid={}, layout={})",
                 status.pid, status.layout
             );
         }
         Err(err) => {
-            eprintln!("my-ime: {err}");
+            eprintln!("xuche: {err}");
             return ExitCode::FAILURE;
         }
     }
@@ -273,7 +273,7 @@ fn run_start(
                 println!("started frontend '{}' (pid={pid})", kind.as_str());
             }
             Err(err) => {
-                eprintln!("my-ime: {err}");
+                eprintln!("xuche: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -283,7 +283,7 @@ fn run_start(
         match activate_ibus_engine() {
             Ok(active) => println!("activated IBus engine '{active}'"),
             Err(err) => {
-                eprintln!("my-ime: {err}");
+                eprintln!("xuche: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -299,14 +299,14 @@ fn run_stop(socket_dir: &Path) -> ExitCode {
                 println!("stopped frontend '{}' (pid={pid})", kind.as_str());
             }
             if report.daemon_stopped {
-                println!("stopped my-ime-daemon");
+                println!("stopped xuche-daemon");
             } else if report.stopped_frontends.is_empty() {
-                println!("my-ime-daemon is not running");
+                println!("xuche-daemon is not running");
             }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("my-ime: {err}");
+            eprintln!("xuche: {err}");
             ExitCode::FAILURE
         }
     }
@@ -317,7 +317,7 @@ fn run_watch(socket_dir: &Path) -> ExitCode {
         Ok(sub) => sub,
         Err(err) => {
             eprintln!(
-                "my-ime watch: failed to connect to {}: {err}",
+                "xuche watch: failed to connect to {}: {err}",
                 socket_dir.display()
             );
             return ExitCode::FAILURE;
@@ -334,7 +334,7 @@ fn run_watch(socket_dir: &Path) -> ExitCode {
                 }
             }
             Err(err) => {
-                eprintln!("my-ime watch: read error: {err}");
+                eprintln!("xuche watch: read error: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -368,7 +368,7 @@ fn main() -> ExitCode {
     let parsed = match parse_args(env::args().skip(1)) {
         Ok(p) => p,
         Err(msg) => {
-            eprintln!("my-ime: {msg}");
+            eprintln!("xuche: {msg}");
             return ExitCode::FAILURE;
         }
     };
@@ -382,7 +382,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CommandKind::Version => {
-            println!("my-ime {}", env!("CARGO_PKG_VERSION"));
+            println!("xuche {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         CommandKind::Start {
@@ -451,7 +451,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("my-ime reload: {err}");
+                eprintln!("xuche reload: {err}");
                 ExitCode::FAILURE
             }
         },
@@ -471,7 +471,7 @@ fn run_settings(socket_dir: &Path, config_path: Option<&Path>) -> ExitCode {
     match cmd.status() {
         Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
         Err(err) => {
-            eprintln!("my-ime settings: failed to launch {}: {err}", bin.display());
+            eprintln!("xuche settings: failed to launch {}: {err}", bin.display());
             ExitCode::FAILURE
         }
     }

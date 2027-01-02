@@ -1,4 +1,4 @@
-# `my-ime` Project & GNOME Wayland Engineering Guide (`GEMINI.md`)
+# `xuche` Project & GNOME Wayland Engineering Guide (`GEMINI.md`)
 
 ## 1. Architecture & Strict Module Boundaries
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full layout and IPC schema.
@@ -38,7 +38,7 @@ All four behaviors below were proven via live GNOME Shell 51 (`inputMethod.js`),
   - Expose `ActiveSurroundingText` (`true`), `FocusId` (`false`), and `RequireSurroundingText` (on `Enable`) so `ibus-daemon` always forwards `SetSurroundingText` (flushing deferred identical preedits in 1–4ms instead of hitting the 16ms 1-frame `FallbackTimer`).
   - For distinct transitions (`ㄱ → ㄴ`) and flushes (`Space`/`BackSpace`), send `CommitText` first, then `UpdatePreeditText` (for clear: `text=""`, `visible=false`, `mode=IBUS_ENGINE_PREEDIT_CLEAR (0)`, **no** trailing `HidePreeditText` during `ProcessKeyEvent`).
   - Keep `HidePreeditText` only on lifecycle silent resets (`Reset`/`FocusOut`/`Disable`) and fail-open clears.
-  - **Important:** Always run the **release** binary (`target/release/my-ime-ibus-engine`) when evaluating flicker; debug builds inflate per-signal latency.
+  - **Important:** Always run the **release** binary (`target/release/xuche-ibus-engine`) when evaluating flicker; debug builds inflate per-signal latency.
 
 ### 2.3 BackSpace Hold Repeat During Hangul Composition (`"ㅌㅌㅌㅌㅌ가"`)
 - **Root Cause:** When the initial `BackSpace` press returns `handled=true` (decomposing `가 → ㄱ → ""`), Mutter drives compositor-side repeats into `ProcessKeyEvent`, but drops subsequent repeat ticks once `ProcessKeyEvent` transitions to `handled=false` instead of delivering them via `wl_keyboard`.
@@ -59,18 +59,18 @@ All four behaviors below were proven via live GNOME Shell 51 (`inputMethod.js`),
 
 ## 3. Debugging & Verification Workflow
 
-### Opt-in Debug Tracing (`MY_IME_DEBUG=1`)
-Both `frontend-ibus-engine` and `frontend-ibus` support zero-overhead opt-in trace logging (enabled when `MY_IME_DEBUG` is `1`, `true`, `yes`, or `debug`):
+### Opt-in Debug Tracing (`XUCHE_DEBUG=1`)
+Both `frontend-ibus-engine` and `frontend-ibus` support zero-overhead opt-in trace logging (enabled when `XUCHE_DEBUG` is `1`, `true`, `yes`, or `debug`):
 ```bash
 # Build release engine (matches production latency)
 cargo build --release -p daemon -p frontend-ibus-engine
 
 # Run standalone engine with stderr or file trace logging
-MY_IME_DEBUG=1 MY_IME_LOG=stderr ./target/release/my-ime-ibus-engine
-# or: MY_IME_DEBUG=1 MY_IME_LOG=/tmp/my-ime-engine.log ./target/release/my-ime-ibus-engine
+XUCHE_DEBUG=1 XUCHE_LOG=stderr ./target/release/xuche-ibus-engine
+# or: XUCHE_DEBUG=1 XUCHE_LOG=/tmp/xuche-engine.log ./target/release/xuche-ibus-engine
 
 # Activate on GNOME ibus-daemon (ignore harmless XWayland setxkbmap warning; verify with `ibus engine`)
-ibus engine my-ime || true
+ibus engine xuche || true
 ibus engine
 ```
 What to look for in traces:

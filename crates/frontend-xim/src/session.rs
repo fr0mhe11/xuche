@@ -271,7 +271,7 @@ impl IcSyncMachine {
                         .push_back(OutboundOp::SetPreedit(next_preedit.to_string()));
                 }
             } else {
-                // Without a sync barrier (`UnsetIcFocus`, `MY_IME_XIM_SYNC=0`, or after
+                // Without a sync barrier (`UnsetIcFocus`, `XUCHE_XIM_SYNC=0`, or after
                 // circuit-breaker downgrade), clear wire preedit *before* committing
                 // (matching kime): sending an async `XIM_COMMIT` first causes libX11's
                 // `XPutBackEvent` to commit the text while GTK3 `im-xim` still renders
@@ -296,7 +296,8 @@ impl IcSyncMachine {
                 self.outbound
                     .push_back(OutboundOp::SetPreedit(preedit.to_string()));
             } else if force_clear_preedit && self.preedit.is_active() {
-                self.outbound.push_back(OutboundOp::SetPreedit(String::new()));
+                self.outbound
+                    .push_back(OutboundOp::SetPreedit(String::new()));
             }
         }
     }
@@ -422,11 +423,7 @@ impl IcSyncMachine {
         if rem.is_zero() {
             Some(0)
         } else {
-            Some(
-                rem.as_nanos()
-                    .div_ceil(1_000_000)
-                    .min(i32::MAX as u128) as libc::c_int,
-            )
+            Some(rem.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as libc::c_int)
         }
     }
 }
@@ -568,7 +565,14 @@ mod tests {
         assert!(sm.on_sync_reply());
         let after_sync2 = sm.drain_ready_requests(1, 1, t0);
         assert_eq!(after_sync2.len(), 3);
-        assert!(matches!(after_sync2[0], Request::PreeditDraw { chg_length: 1, caret: 0, .. }));
+        assert!(matches!(
+            after_sync2[0],
+            Request::PreeditDraw {
+                chg_length: 1,
+                caret: 0,
+                ..
+            }
+        ));
         assert!(matches!(after_sync2[1], Request::PreeditDone { .. }));
         assert_eq!(
             after_sync2[2],
@@ -647,7 +651,14 @@ mod tests {
         sm.clear_queues();
         let clear_reqs = sm.reset_wire_preedit(1, 1);
         assert_eq!(clear_reqs.len(), 2);
-        assert!(matches!(clear_reqs[0], Request::PreeditDraw { chg_length: 1, caret: 0, .. }));
+        assert!(matches!(
+            clear_reqs[0],
+            Request::PreeditDraw {
+                chg_length: 1,
+                caret: 0,
+                ..
+            }
+        ));
         assert!(matches!(clear_reqs[1], Request::PreeditDone { .. }));
         assert!(!sm.has_active_preedit());
         assert!(sm.reset_wire_preedit(1, 1).is_empty());
@@ -725,11 +736,7 @@ mod tests {
         let t0 = Instant::now();
 
         let rel = sample_key_event(KEY_RELEASE_EVENT, 65);
-        sm.enqueue_key_response(
-            &KeyResponse::bypass(),
-            Some(key_event_to_xim(&rel)),
-            false,
-        );
+        sm.enqueue_key_response(&KeyResponse::bypass(), Some(key_event_to_xim(&rel)), false);
         let reqs = sm.drain_ready_requests(1, 1, t0);
         assert_eq!(
             reqs,
@@ -800,11 +807,7 @@ mod tests {
 
         // Daemon crashed: bypass response with force_clear_preedit = true clears "한" first.
         let ev = sample_key_event(KEY_PRESS_EVENT, 38);
-        sm.enqueue_key_response(
-            &KeyResponse::bypass(),
-            Some(key_event_to_xim(&ev)),
-            true,
-        );
+        sm.enqueue_key_response(&KeyResponse::bypass(), Some(key_event_to_xim(&ev)), true);
         let reqs = sm.drain_ready_requests(1, 1, t0);
         assert_eq!(reqs.len(), 3);
         assert!(matches!(reqs[0], Request::PreeditDraw { .. }));
@@ -879,7 +882,10 @@ mod tests {
         assert!(!is_synthetic_x11_repeat_release(&rel, Some(&press_later)));
         assert!(!is_synthetic_x11_repeat_release(&rel, Some(&press_other)));
         assert!(!is_synthetic_x11_repeat_release(&rel, None));
-        assert!(!is_synthetic_x11_repeat_release(&press_same, Some(&press_same)));
+        assert!(!is_synthetic_x11_repeat_release(
+            &press_same,
+            Some(&press_same)
+        ));
     }
 
     #[test]
@@ -952,7 +958,7 @@ mod tests {
         let _ = sm.drain_ready_requests(1, 1, t0);
         assert!(sm.has_active_preedit());
 
-        // When sync mode is disabled (`MY_IME_XIM_SYNC=0` or circuit-breaker downgrade),
+        // When sync mode is disabled (`XUCHE_XIM_SYNC=0` or circuit-breaker downgrade),
         // there is no `XIM_SYNC_REPLY` barrier, so preedit clears BEFORE async Commit
         // and any follow-up preedit opens cleanly afterward.
         sm.enqueue_key_response(
@@ -966,7 +972,14 @@ mod tests {
         );
         let reqs = sm.drain_ready_requests(1, 1, t0);
         assert_eq!(reqs.len(), 5);
-        assert!(matches!(reqs[0], Request::PreeditDraw { chg_length: 1, caret: 0, .. }));
+        assert!(matches!(
+            reqs[0],
+            Request::PreeditDraw {
+                chg_length: 1,
+                caret: 0,
+                ..
+            }
+        ));
         assert!(matches!(reqs[1], Request::PreeditDone { .. }));
         assert_eq!(
             reqs[2],

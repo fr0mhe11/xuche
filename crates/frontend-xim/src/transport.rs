@@ -176,9 +176,7 @@ impl IcInfo {
     /// Returns the window whose coordinate space `preedit_spot` is relative to
     /// (`FocusWindow` per XIM spec, falling back to `ClientWindow`).
     pub fn target_window(&self) -> Option<u32> {
-        self.app_focus_win
-            .or(self.app_win)
-            .map(NonZeroU32::get)
+        self.app_focus_win.or(self.app_win).map(NonZeroU32::get)
     }
 }
 
@@ -502,9 +500,9 @@ impl<C: Connection> XimTransport<C> {
                     }
                 }
             }
-            let _ = self
-                .conn
-                .set_selection_owner(x11rb::NONE, self.atoms.server_name, CURRENT_TIME);
+            let _ =
+                self.conn
+                    .set_selection_owner(x11rb::NONE, self.atoms.server_name, CURRENT_TIME);
         }
 
         let _ = self.conn.destroy_window(self.im_win);
@@ -536,7 +534,9 @@ impl<C: Connection> XimTransport<C> {
                 let dead_com_wins: Vec<Window> = self
                     .connections
                     .iter()
-                    .filter_map(|(&com_win, conn)| (conn.client_win == ev.window).then_some(com_win))
+                    .filter_map(|(&com_win, conn)| {
+                        (conn.client_win == ev.window).then_some(com_win)
+                    })
                     .collect();
                 if dead_com_wins.is_empty() {
                     return Ok(EventOutcome::Ignored);
@@ -1067,12 +1067,7 @@ impl<C: Connection> XimTransport<C> {
         }
     }
 
-    fn get_ic(
-        &self,
-        com_win: Window,
-        im_id: u16,
-        ic_id: u16,
-    ) -> Result<&IcInfo, TransportError> {
+    fn get_ic(&self, com_win: Window, im_id: u16, ic_id: u16) -> Result<&IcInfo, TransportError> {
         self.connections
             .get(&com_win)
             .and_then(|c| c.ims.get(im_id))

@@ -26,10 +26,8 @@ struct TempSocketDir {
 impl TempSocketDir {
     fn new(name: &str) -> Self {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "my-ime-m1-{name}-{}-{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("xuche-m1-{name}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp socket dir");
         Self { path }
@@ -217,7 +215,10 @@ async fn event_broadcast_and_stalled_subscriber_does_not_block() {
         let (committed, preedit) = type_hangul(&mut client, "gks");
         assert_eq!(committed, "");
         assert_eq!(preedit, "한");
-        assert_eq!(client.focus_out(), KeyResponse::flush_and_bypass("한".into()));
+        assert_eq!(
+            client.focus_out(),
+            KeyResponse::flush_and_bypass("한".into())
+        );
 
         // Collect events from the healthy subscriber.
         let mut received = Vec::new();
@@ -232,15 +233,9 @@ async fn event_broadcast_and_stalled_subscriber_does_not_block() {
         assert!(received.contains(&OutputEvent::ModeChanged {
             mode: InputMode::Hangul,
         }));
-        assert!(received.contains(&OutputEvent::PreeditChanged {
-            text: "ㅎ".into(),
-        }));
-        assert!(received.contains(&OutputEvent::PreeditChanged {
-            text: "하".into(),
-        }));
-        assert!(received.contains(&OutputEvent::PreeditChanged {
-            text: "한".into(),
-        }));
+        assert!(received.contains(&OutputEvent::PreeditChanged { text: "ㅎ".into() }));
+        assert!(received.contains(&OutputEvent::PreeditChanged { text: "하".into() }));
+        assert!(received.contains(&OutputEvent::PreeditChanged { text: "한".into() }));
         assert!(received.contains(&OutputEvent::PreeditChanged {
             text: String::new(),
         }));
@@ -545,7 +540,10 @@ async fn global_mode_sync_broadcasts_preedit_clear_and_preserves_commit() {
             }
         }
         assert!(saw_han, "expected PreeditChanged(\"한\")");
-        assert!(saw_clear, "expected PreeditChanged(\"\") after global mode sync");
+        assert!(
+            saw_clear,
+            "expected PreeditChanged(\"\") after global mode sync"
+        );
     })
     .await
     .expect("global sync test");

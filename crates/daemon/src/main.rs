@@ -1,4 +1,4 @@
-//! `my-ime-daemon` binary: binds `input.sock` and `events.sock` until SIGINT/SIGTERM.
+//! `xuche-daemon` binary: binds `input.sock` and `events.sock` until SIGINT/SIGTERM.
 
 use std::env;
 use std::path::PathBuf;
@@ -34,7 +34,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 config_path = Some(PathBuf::from(val));
             }
             "--help" | "-h" => {
-                println!("Usage: my-ime-daemon [--socket-dir <DIR>] [--config <FILE>]");
+                println!("Usage: xuche-daemon [--socket-dir <DIR>] [--config <FILE>]");
                 std::process::exit(0);
             }
             other => {
@@ -56,7 +56,7 @@ async fn main() -> ExitCode {
     let cli = match parse_args() {
         Ok(args) => args,
         Err(msg) => {
-            eprintln!("my-ime-daemon: {msg}");
+            eprintln!("xuche-daemon: {msg}");
             return ExitCode::FAILURE;
         }
     };
@@ -65,7 +65,7 @@ async fn main() -> ExitCode {
         Some(ref path) => match Config::load_or_default(path) {
             Ok(c) => c,
             Err(err) => {
-                eprintln!("my-ime-daemon: failed to load {}: {err}", path.display());
+                eprintln!("xuche-daemon: failed to load {}: {err}", path.display());
                 return ExitCode::FAILURE;
             }
         },
@@ -75,7 +75,7 @@ async fn main() -> ExitCode {
     let running = match start_server_with_config_path(&cli.socket_dir, cfg, cli.config_path) {
         Ok(d) => d,
         Err(err) => {
-            eprintln!("my-ime-daemon: failed to start: {err}");
+            eprintln!("xuche-daemon: failed to start: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -110,12 +110,12 @@ async fn run_signal_loop(running: &RunningDaemon) {
                 match running.reload_config() {
                     Ok(status) => {
                         eprintln!(
-                            "my-ime-daemon: reloaded config (layout={}, flexible_compose_order={})",
+                            "xuche-daemon: reloaded config (layout={}, flexible_compose_order={})",
                             status.layout, status.flexible_compose_order
                         );
                     }
                     Err(err) => {
-                        eprintln!("my-ime-daemon: SIGHUP reload failed: {err}");
+                        eprintln!("xuche-daemon: SIGHUP reload failed: {err}");
                     }
                 }
             }

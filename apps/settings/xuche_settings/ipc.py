@@ -1,4 +1,4 @@
-"""Stateless Unix domain socket NDJSON IPC and CLI runner for my-ime-settings."""
+"""Stateless Unix domain socket NDJSON IPC and CLI runner for xuche-settings."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from typing import Optional
 
-ENV_SOCKET_DIR = "MY_IME_SOCKET_DIR"
+ENV_SOCKET_DIR = "XUCHE_SOCKET_DIR"
 INPUT_SOCKET_NAME = "input.sock"
 DEFAULT_TIMEOUT_SECS = 0.5
 
@@ -53,19 +53,19 @@ def default_socket_dir() -> Path:
         return Path(override)
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg:
-        return Path(xdg) / "my-ime"
-    return Path(tempfile.gettempdir()) / "my-ime"
+        return Path(xdg) / "xuche"
+    return Path(tempfile.gettempdir()) / "xuche"
 
 
 def default_config_path() -> Path:
     """Mirrors `protocol::paths::default_config_path`."""
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if xdg:
-        return Path(xdg) / "my-ime" / "config.toml"
+        return Path(xdg) / "xuche" / "config.toml"
     home = os.environ.get("HOME", "").strip()
     if home:
-        return Path(home) / ".config" / "my-ime" / "config.toml"
-    return Path.home() / ".config" / "my-ime" / "config.toml"
+        return Path(home) / ".config" / "xuche" / "config.toml"
+    return Path.home() / ".config" / "xuche" / "config.toml"
 
 
 def input_socket_path(socket_dir: Path) -> Path:
@@ -149,32 +149,32 @@ def reload_config(
     raise IpcError(f"unexpected response type: {resp_type!r}")
 
 
-def find_my_ime_cli(script_path: Optional[Path] = None) -> Optional[Path]:
-    """Finds the `my-ime` CLI binary next to the app, in repo target/, or on $PATH."""
+def find_xuche_cli(script_path: Optional[Path] = None) -> Optional[Path]:
+    """Finds the `xuche` CLI binary next to the app, in repo target/, or on $PATH."""
     candidates: list[Path] = []
     if script_path is not None:
         resolved = script_path.resolve()
-        # Installed sibling (e.g. /usr/local/bin/my-ime-settings -> /usr/local/bin/my-ime)
-        candidates.append(resolved.parent / "my-ime")
-        # Repo layout: <repo>/apps/settings/my-ime-settings -> <repo>/target/{release,debug}/my-ime
+        # Installed sibling (e.g. /usr/local/bin/xuche-settings -> /usr/local/bin/xuche)
+        candidates.append(resolved.parent / "xuche")
+        # Repo layout: <repo>/apps/settings/xuche-settings -> <repo>/target/{release,debug}/xuche
         for parent in resolved.parents:
             if (parent / "Cargo.toml").is_file():
-                candidates.append(parent / "target" / "release" / "my-ime")
-                candidates.append(parent / "target" / "debug" / "my-ime")
+                candidates.append(parent / "target" / "release" / "xuche")
+                candidates.append(parent / "target" / "debug" / "xuche")
                 break
     else:
         here = Path(__file__).resolve()
         for parent in here.parents:
             if (parent / "Cargo.toml").is_file():
-                candidates.append(parent / "target" / "release" / "my-ime")
-                candidates.append(parent / "target" / "debug" / "my-ime")
+                candidates.append(parent / "target" / "release" / "xuche")
+                candidates.append(parent / "target" / "debug" / "xuche")
                 break
 
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
 
-    found = shutil.which("my-ime")
+    found = shutil.which("xuche")
     return Path(found) if found else None
 
 
@@ -184,15 +184,15 @@ def run_cli_action(
     config_path: Path,
     script_path: Optional[Path] = None,
 ) -> tuple[bool, str]:
-    """Runs `my-ime start` or `my-ime restart` and returns (ok, output_message)."""
+    """Runs `xuche start` or `xuche restart` and returns (ok, output_message)."""
     if action not in {"start", "restart"}:
         return False, f"unsupported action: {action}"
 
-    cli = find_my_ime_cli(script_path)
+    cli = find_xuche_cli(script_path)
     if cli is None:
         return (
             False,
-            "Could not find `my-ime` CLI binary on PATH or in target/release",
+            "Could not find `xuche` CLI binary on PATH or in target/release",
         )
 
     cmd = [
@@ -212,9 +212,9 @@ def run_cli_action(
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, f"failed to run `my-ime {action}`: {exc}"
+        return False, f"failed to run `xuche {action}`: {exc}"
 
     output = (proc.stdout or proc.stderr or "").strip()
     if proc.returncode == 0:
         return True, output or f"Daemon {action} succeeded"
-    return False, output or f"`my-ime {action}` exited with code {proc.returncode}"
+    return False, output or f"`xuche {action}` exited with code {proc.returncode}"

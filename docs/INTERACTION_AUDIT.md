@@ -1,4 +1,4 @@
-# Cross-Feature & Lifecycle Interaction Audit (`my-ime`)
+# Cross-Feature & Lifecycle Interaction Audit (`xuche`)
 
 - **Scope:** 6 frontends (`frontend-wayland`, `frontend-ibus`, `frontend-ibus-engine`, `frontend-xim`, `frontends/gtk`, `frontends/qt`) + `crates/engine` + `crates/daemon` + `crates/client-sdk` + `crates/client-sdk-ffi`
 - **Method:** Read-only static trace across 5 interaction patterns (Side-Effect Clashes, Early-Return Skipped State Updates, Press↔Release Asymmetry, Multi-Frontend & Reconnect Races, Engine Boundary Cases). Zero speculative findings; every item below has verified `file:line` proof.
@@ -36,7 +36,7 @@
 - **근거:** `crates/client-sdk/src/input.rs:129-140, 197-236` (`request_with_reconnect`가 재연결 성공 후 `is_connected() == true` + `KeyResponse::bypass()` 반환) ↔ 6개 프론트엔드의 `!is_connected()` 판별 (`frontend-wayland/src/main.rs:248`, `frontend-xim/src/handler.rs:185`, `frontend-ibus/src/context.rs:197`, `frontend-ibus-engine/src/engine.rs:175`, `frontends/gtk/common.h:118`, `frontends/qt/input_context.cpp:159`).
 - **재현 시퀀스:**
   1. 임의의 프론트엔드에서 `"한"` 조합 중(로컬 `last_preedit = "한"` / `preedit_visible = true` / `current_preedit_ = "한"`).
-  2. 키 입력 사이에 `my-ime-daemon` 재시작(신규 데몬은 기본 `InputMode::Latin`, 빈 컨텍스트로 기동).
+  2. 키 입력 사이에 `xuche-daemon` 재시작(신규 데몬은 기본 `InputMode::Latin`, 빈 컨텍스트로 기동).
   3. 사용자가 `'a'`·`Shift_L`·`BackSpace` 등 입력 → `request_with_reconnect`의 1차 시도 실패 → `had_existing_conn == true`이므로 즉시 새 데몬에 재연결해 새 `ContextId` 발급 및 `KeyEvent` 재전송 → `KeyResponse::bypass()`(`preedit: None`) 수신.
   4. 프론트엔드는 `is_connected() == true`와 `preedit == None`을 보고 로컬 preedit을 지우지 않음.
 - **증상:** 데몬 재시작 후 새 영문 입력이 들어가는데도 이전 `"한"` 밑줄 잔상이 `FocusOut`/`Reset` 전까지 화면에 고착됨.
@@ -78,10 +78,10 @@
 #### [M4] `frontends/gtk` 비밀번호 `FocusIn` 전파 & `frontends/qt` 실행 중 `ImHints`/`ImEnabled` 전환 미감지
 - **패턴:** 1·2 (비밀번호 라이프사이클 일관성)
 - **근거:**
-  - `frontends/gtk/common.h:174-179`: `my_ime_gtk_common_focus_in`이 `my_ime_gtk_is_sensitive_purpose` 확인 없이 `my_ime_client_focus_in` 호출.
-  - `frontends/qt/input_context.cpp:238-241`: `MyImeInputContext::update`가 `!queries.testFlag(Qt::ImCursorRectangle)`이면 조기 리턴해 `ImHints`/`ImEnabled` 동적 변경(예: 비밀번호 보기/숨기기 토글, `setReadOnly(true)`)을 즉시 반영하지 못함.
+  - `frontends/gtk/common.h:174-179`: `xuche_gtk_common_focus_in`이 `xuche_gtk_is_sensitive_purpose` 확인 없이 `xuche_client_focus_in` 호출.
+  - `frontends/qt/input_context.cpp:238-241`: `XucheInputContext::update`가 `!queries.testFlag(Qt::ImCursorRectangle)`이면 조기 리턴해 `ImHints`/`ImEnabled` 동적 변경(예: 비밀번호 보기/숨기기 토글, `setReadOnly(true)`)을 즉시 반영하지 못함.
 - **증상:** GTK 비밀번호창 포커스 시 `events.sock`에 `FocusChanged(true)` 발행(HUD가 비밀번호창에서 활성 표시); Qt에서 조합 중 비밀번호/읽기전용 전환 시 다음 키 입력 전까지 밑줄 잔존.
-- **최소 수정안:** `common.h:175`에서 `!my_ime_gtk_is_sensitive_purpose(GTK_IM_CONTEXT(self))`일 때만 `my_ime_client_focus_in` 호출; `input_context.cpp:238`에서 `queries.intersects(Qt::ImEnabled | Qt::ImHints)`이고 `has_focus_object_`일 때 `!objectAcceptsInputMethod`이면 즉시 `setFocusObject(nullptr)` 호출.
+- **최소 수정안:** `common.h:175`에서 `!xuche_gtk_is_sensitive_purpose(GTK_IM_CONTEXT(self))`일 때만 `xuche_client_focus_in` 호출; `input_context.cpp:238`에서 `queries.intersects(Qt::ImEnabled | Qt::ImHints)`이고 `has_focus_object_`일 때 `!objectAcceptsInputMethod`이면 즉시 `setFocusObject(nullptr)` 호출.
 
 ---
 
@@ -99,7 +99,7 @@
 - **`crates/frontend-xim` (`main.rs:144-147`, `handler.rs:148-307`, `session.rs:180-277`):** `MappingNotify`·`SetIcValues`가 동기화 큐/preedit 상태를 오염시키지 않으며, `KeyRelease` 비동기 우회 및 `Alt_R` Release 토글 시 `PreeditDone → Commit(sync) → Forward(Release)` 순서 정상.
 - **`crates/frontend-ibus-engine` (`engine.rs:100-286`, `ibus_types.rs:208-269`):** 싱글톤 엔진 규약에 맞게 `FocusOut`/`Disable` 시 `content_purpose` 초기화 및 무음 리셋(`IBUS_ENGINE_PREEDIT_COMMIT`), Fail-Open 시 `plan_fail_open_clear` 정상.
 - **`crates/frontend-wayland` (`main.rs:212-380, 451-476, 556-561`, `v2.rs:173-198`, `repeat.rs`):** `v1::Event::Reset`과 `v2` 활성 유지 `Done` 모두 `RepeatController`를 끊지 않으며, `WlSeat::Capabilities` 핫플러그/중복 방어, `is_sensitive()` 데몬 미호출 + bypassed 반복, `v2` 비활성 중 `Modifiers` 동기화 정상.
-- **FFI 메모리 수명 (`frontends/gtk/common.h:104`, `frontends/qt/input_context.cpp:156, 205, 366`, `crates/client-sdk-ffi/src/lib.rs`):** 모든 조기 리턴·정상·파괴 위젯 경로에서 `my_ime_key_response_free` 누락 0건, 패닉 `catch_unwind` 및 NULL 안전.
+- **FFI 메모리 수명 (`frontends/gtk/common.h:104`, `frontends/qt/input_context.cpp:156, 205, 366`, `crates/client-sdk-ffi/src/lib.rs`):** 모든 조기 리턴·정상·파괴 위젯 경로에서 `xuche_key_response_free` 누락 0건, 패닉 `catch_unwind` 및 NULL 안전.
 
 ---
 
@@ -114,5 +114,5 @@
    - `crates/engine/src/lib.rs`: `held_toggle_key` 단일 진실 공급원으로 6개 프론트엔드 전원의 `Shift+Space` 등 길게 누름 토글 반복 억제(BackSpace·한글 연타 비억제, `Shift` 선해제 방어) + 단위 테스트.
    - `crates/frontend-wayland/src/main.rs`, `frontends/qt/input_context.{hpp,cpp}`, `crates/frontend-xim/src/{session,handler,main}.rs`: 프론트엔드 중복 토글 휴리스틱 제거 + Qt6(`!pressed && isAutoRepeat()`)·XIM(동일 타임스탬프 X11 합성 `Release+Press`)의 가짜 `KeyRelease` 정규화만 유지.
    - `frontends/qt/input_context.cpp`: `applyResponse` 재진입 `reset()` 가드(`M3`) + `update()`의 `ImEnabled | ImHints` 동적 전환 즉시 반영(`M4`).
-   - `frontends/gtk/common.h`: `focus_in`에서 비밀번호/PIN 시 `my_ime_client_focus_in` 생략(`M4`).
+   - `frontends/gtk/common.h`: `focus_in`에서 비밀번호/PIN 시 `xuche_client_focus_in` 생략(`M4`).
 3. **검증:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --release --workspace`, `make -B -C frontends/gtk`, `cmake --build frontends/qt/build` 전부 통과.

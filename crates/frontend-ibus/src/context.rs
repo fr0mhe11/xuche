@@ -382,13 +382,7 @@ impl InputContext {
     }
 
     #[zbus(name = "SetSurroundingText")]
-    async fn set_surrounding_text(
-        &self,
-        _text: Value<'_>,
-        _cursor_pos: u32,
-        _anchor_pos: u32,
-    ) {
-    }
+    async fn set_surrounding_text(&self, _text: Value<'_>, _cursor_pos: u32, _anchor_pos: u32) {}
 
     #[zbus(name = "SetContentType")]
     async fn set_content_type_method(
@@ -521,7 +515,7 @@ mod tests {
         let path = OwnedObjectPath::try_from("/org/freedesktop/IBus/InputContext_1")
             .expect("valid object path");
         let isolated_dir = PathBuf::from(format!(
-            "/tmp/my-ime-ibus-h1-nonexistent-{}",
+            "/tmp/xuche-ibus-h1-nonexistent-{}",
             std::process::id()
         ));
         let client = InputClient::with_socket_dir(isolated_dir, ProtocolKind::Ibus);
@@ -552,7 +546,7 @@ mod tests {
         let path = OwnedObjectPath::try_from("/org/freedesktop/IBus/InputContext_2")
             .expect("valid object path");
         let isolated_dir = PathBuf::from(format!(
-            "/tmp/my-ime-ibus-post-process-nonexistent-{}",
+            "/tmp/xuche-ibus-post-process-nonexistent-{}",
             std::process::id()
         ));
         let client = InputClient::with_socket_dir(isolated_dir, ProtocolKind::Ibus);

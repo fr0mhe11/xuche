@@ -1,4 +1,4 @@
-//! Lightweight logger controlled by `MY_IME_LOG` (default `/tmp/my-ime-wayland.log` or `stderr`).
+//! Lightweight logger controlled by `XUCHE_LOG` (default `/tmp/xuche-wayland.log` or `stderr`).
 
 use std::env;
 use std::fs::{File, OpenOptions};
@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-const DEFAULT_LOG_PATH: &str = "/tmp/my-ime-wayland.log";
+const DEFAULT_LOG_PATH: &str = "/tmp/xuche-wayland.log";
 
 enum LogSink {
     File(File),
@@ -17,10 +17,10 @@ static SINK: OnceLock<Mutex<LogSink>> = OnceLock::new();
 static DEBUG_ENABLED: OnceLock<bool> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
 
-/// Returns `true` when `MY_IME_DEBUG` is enabled (`1`, `true`, `yes`, or `debug`).
+/// Returns `true` when `XUCHE_DEBUG` is enabled (`1`, `true`, `yes`, or `debug`).
 pub fn debug_enabled() -> bool {
     *DEBUG_ENABLED.get_or_init(|| {
-        env::var("MY_IME_DEBUG")
+        env::var("XUCHE_DEBUG")
             .ok()
             .as_deref()
             .map(str::trim)
@@ -39,7 +39,7 @@ pub fn elapsed_ms() -> u128 {
 
 fn sink() -> &'static Mutex<LogSink> {
     SINK.get_or_init(|| {
-        let target = env::var("MY_IME_LOG").unwrap_or_else(|_| DEFAULT_LOG_PATH.to_string());
+        let target = env::var("XUCHE_LOG").unwrap_or_else(|_| DEFAULT_LOG_PATH.to_string());
         if target.is_empty() || target.eq_ignore_ascii_case("stderr") {
             return Mutex::new(LogSink::Stderr);
         }
@@ -48,7 +48,7 @@ fn sink() -> &'static Mutex<LogSink> {
             Err(err) => {
                 let _ = writeln!(
                     io::stderr(),
-                    "my-ime-wayland: cannot open log file {target} ({err}), falling back to stderr"
+                    "xuche-wayland: cannot open log file {target} ({err}), falling back to stderr"
                 );
                 Mutex::new(LogSink::Stderr)
             }

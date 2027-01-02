@@ -298,7 +298,10 @@ mod tests {
     #[test]
     fn ndjson_rejects_empty_frame() {
         let err = decode_ndjson::<InputRequest>("   \n").unwrap_err();
-        assert!(matches!(err, ProtocolError::Json(_) | ProtocolError::EmptyFrame));
+        assert!(matches!(
+            err,
+            ProtocolError::Json(_) | ProtocolError::EmptyFrame
+        ));
         let err_empty = decode_ndjson::<InputRequest>("\r\n").unwrap_err();
         assert!(matches!(err_empty, ProtocolError::EmptyFrame));
     }

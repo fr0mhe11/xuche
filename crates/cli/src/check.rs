@@ -1,4 +1,4 @@
-//! Environment, config, daemon, and engine smoke diagnostics (`my-ime check`).
+//! Environment, config, daemon, and engine smoke diagnostics (`xuche check`).
 
 use std::env;
 use std::path::Path;
@@ -124,7 +124,7 @@ pub fn run_check(socket_dir: &Path, config_path: Option<&Path>) -> ExitCode {
                         Level::Warn,
                         "Config sync",
                         &format!(
-                            "daemon uses layout={} (flexible={}), disk has layout={} (flexible={}) -> run `my-ime reload`",
+                            "daemon uses layout={} (flexible={}), disk has layout={} (flexible={}) -> run `xuche reload`",
                             status.layout,
                             status.flexible_compose_order,
                             cfg.layout.as_str(),
@@ -139,7 +139,7 @@ pub fn run_check(socket_dir: &Path, config_path: Option<&Path>) -> ExitCode {
             report.record(
                 Level::Warn,
                 "Daemon",
-                &format!("stopped ({}) -> run `my-ime start`", socket_dir.display()),
+                &format!("stopped ({}) -> run `xuche start`", socket_dir.display()),
             );
             None
         }
@@ -191,9 +191,11 @@ pub fn run_check(socket_dir: &Path, config_path: Option<&Path>) -> ExitCode {
     }
 
     if desktop.to_ascii_lowercase().contains("gnome") {
-        check_gnome_ibus(&mut report);
+        check_gnome_ibus(&mut report, &session);
+    } else if session.eq_ignore_ascii_case("wayland") {
+        check_wayland_im_env(&mut report);
     } else {
-        check_generic_im_env(&mut report);
+        check_x11_im_env(&mut report);
     }
 
     println!(
@@ -311,11 +313,11 @@ fn smoke_test_local_engine(cfg: Config) -> Result<String, String> {
     ))
 }
 
-fn check_gnome_ibus(report: &mut Report) {
+fn check_gnome_ibus(report: &mut Report, session: &str) {
     let xml_candidates = [
-        Path::new("/usr/share/ibus/component/my-ime.xml").to_path_buf(),
+        Path::new("/usr/share/ibus/component/xuche.xml").to_path_buf(),
         env::var("HOME")
-            .map(|h| Path::new(&h).join(".local/share/ibus/component/my-ime.xml"))
+            .map(|h| Path::new(&h).join(".local/share/ibus/component/xuche.xml"))
             .unwrap_or_default(),
     ];
     if let Some(found) = xml_candidates.iter().find(|p| p.is_file()) {
@@ -328,21 +330,21 @@ fn check_gnome_ibus(report: &mut Report) {
         report.record(
             Level::Warn,
             "IBus component XML",
-            "my-ime.xml not found in /usr/share/ibus/component or ~/.local/share/ibus/component",
+            "xuche.xml not found in /usr/share/ibus/component or ~/.local/share/ibus/component",
         );
     }
 
     match Command::new("ibus").arg("engine").output() {
         Ok(out) if out.status.success() => {
             let active = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if active == "my-ime" {
-                report.record(Level::Ok, "IBus active engine", "my-ime");
+            if active == "xuche" {
+                report.record(Level::Ok, "IBus active engine", "xuche");
             } else {
                 report.record(
                     Level::Warn,
                     "IBus active engine",
                     &format!(
-                        "'{active}' -> run `my-ime start --activate-ibus` or `ibus engine my-ime`"
+                        "'{active}' -> run `xuche start --activate-ibus` or `ibus engine xuche`"
                     ),
                 );
             }
@@ -355,13 +357,172 @@ fn check_gnome_ibus(report: &mut Report) {
             );
         }
     }
+
+    if session.eq_ignore_ascii_case("wayland") {
+        for var in ["GTK_IM_MODULE", "QT_IM_MODULE"] {
+            if let Ok(val) = env::var(var) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    report.record(
+                        Level::Warn,
+                        var,
+                        &format!(
+                            "'{trimmed}' is set globally on GNOME Wayland (unset to avoid ibus-daemon split-brain)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
 }
 
-fn check_generic_im_env(report: &mut Report) {
-    for var in ["GTK_IM_MODULE", "QT_IM_MODULE", "XMODIFIERS"] {
-        match env::var(var) {
-            Ok(val) if !val.is_empty() => report.record(Level::Ok, var, &val),
-            _ => report.record(Level::Warn, var, "unset"),
+fn eval_xmodifiers(val: Option<&str>) -> (Level, String) {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("@im=xuche") => (Level::Ok, "@im=xuche".to_string()),
+        Some(other) => (
+            Level::Warn,
+            format!("'{other}' (expected '@im=xuche' for XIM / XWayland)"),
+        ),
+        None => (
+            Level::Warn,
+            "unset (set XMODIFIERS=@im=xuche for XIM / XWayland)".to_string(),
+        ),
+    }
+}
+
+fn eval_wayland_im_module(val: Option<&str>) -> (Level, String) {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => (
+            Level::Ok,
+            "unset (recommended Wayland text-input default)".to_string(),
+        ),
+        Some(v) if v.eq_ignore_ascii_case("xuche") => (
+            Level::Ok,
+            format!("{v} (opt-in direct .so mode)"),
+        ),
+        Some(other) => (
+            Level::Warn,
+            format!(
+                "'{other}' (foreign IME; unset for Wayland text-input or set 'xuche' for direct .so)"
+            ),
+        ),
+    }
+}
+
+fn eval_wayland_qt_im_modules(val: Option<&str>) -> Option<(Level, String)> {
+    let trimmed = val.map(str::trim).filter(|s| !s.is_empty())?;
+    let tokens: Vec<&str> = trimmed
+        .split(';')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_xuche_or_wayland = tokens
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("wayland") || t.eq_ignore_ascii_case("xuche"));
+    if has_xuche_or_wayland {
+        Some((Level::Ok, trimmed.to_string()))
+    } else {
+        Some((
+            Level::Warn,
+            format!("'{trimmed}' (foreign IME list; expected 'wayland;xuche;ibus' or 'xuche')"),
+        ))
+    }
+}
+
+fn eval_x11_im_module(var: &str, val: Option<&str>) -> (Level, String) {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v.eq_ignore_ascii_case("xuche") => (Level::Ok, v.to_string()),
+        Some(other) if var == "QT_IM_MODULES" => {
+            let has_xuche = other
+                .split(';')
+                .any(|t| t.trim().eq_ignore_ascii_case("xuche"));
+            if has_xuche {
+                (Level::Ok, other.to_string())
+            } else {
+                (Level::Warn, format!("'{other}' (expected 'xuche' on X11)"))
+            }
         }
+        Some(other) => (Level::Warn, format!("'{other}' (expected 'xuche' on X11)")),
+        None => (Level::Warn, format!("unset (set {var}=xuche on X11)")),
+    }
+}
+
+fn check_wayland_im_env(report: &mut Report) {
+    let xmod = env::var("XMODIFIERS").ok();
+    let (lvl, msg) = eval_xmodifiers(xmod.as_deref());
+    report.record(lvl, "XMODIFIERS", &msg);
+
+    for var in ["GTK_IM_MODULE", "QT_IM_MODULE"] {
+        let val = env::var(var).ok();
+        let (lvl, msg) = eval_wayland_im_module(val.as_deref());
+        report.record(lvl, var, &msg);
+    }
+
+    let qt_modules = env::var("QT_IM_MODULES").ok();
+    if let Some((lvl, msg)) = eval_wayland_qt_im_modules(qt_modules.as_deref()) {
+        report.record(lvl, "QT_IM_MODULES", &msg);
+    }
+}
+
+fn check_x11_im_env(report: &mut Report) {
+    let xmod = env::var("XMODIFIERS").ok();
+    let (lvl, msg) = eval_xmodifiers(xmod.as_deref());
+    report.record(lvl, "XMODIFIERS", &msg);
+
+    for var in ["GTK_IM_MODULE", "QT_IM_MODULE", "QT_IM_MODULES"] {
+        let val = env::var(var).ok();
+        let (lvl, msg) = eval_x11_im_module(var, val.as_deref());
+        report.record(lvl, var, &msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_im_module_accepts_unset_and_xuche_warns_on_foreign() {
+        assert_eq!(eval_wayland_im_module(None).0, Level::Ok);
+        assert_eq!(eval_wayland_im_module(Some("")).0, Level::Ok);
+        assert_eq!(eval_wayland_im_module(Some("xuche")).0, Level::Ok);
+        assert_eq!(eval_wayland_im_module(Some("fcitx")).0, Level::Warn);
+        assert_eq!(eval_wayland_im_module(Some("ibus")).0, Level::Warn);
+        assert_eq!(eval_wayland_im_module(Some("kime")).0, Level::Warn);
+    }
+
+    #[test]
+    fn wayland_qt_im_modules_handles_fallback_chain() {
+        assert!(eval_wayland_qt_im_modules(None).is_none());
+        assert_eq!(
+            eval_wayland_qt_im_modules(Some("wayland;xuche;ibus"))
+                .unwrap()
+                .0,
+            Level::Ok
+        );
+        assert_eq!(
+            eval_wayland_qt_im_modules(Some("fcitx")).unwrap().0,
+            Level::Warn
+        );
+    }
+
+    #[test]
+    fn x11_env_checks_expect_xuche() {
+        assert_eq!(eval_xmodifiers(Some("@im=xuche")).0, Level::Ok);
+        assert_eq!(eval_xmodifiers(Some("@im=fcitx")).0, Level::Warn);
+        assert_eq!(eval_xmodifiers(None).0, Level::Warn);
+
+        assert_eq!(
+            eval_x11_im_module("GTK_IM_MODULE", Some("xuche")).0,
+            Level::Ok
+        );
+        assert_eq!(eval_x11_im_module("GTK_IM_MODULE", None).0, Level::Warn);
+        assert_eq!(
+            eval_x11_im_module("QT_IM_MODULE", Some("kime")).0,
+            Level::Warn
+        );
+        assert_eq!(
+            eval_x11_im_module("QT_IM_MODULES", Some("xuche")).0,
+            Level::Ok
+        );
     }
 }

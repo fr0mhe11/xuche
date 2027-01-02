@@ -17,7 +17,7 @@ pub const IBUS_SHIFT_MASK: u32 = 1 << 0;
 pub const IBUS_LOCK_MASK: u32 = 1 << 1;
 pub const IBUS_CONTROL_MASK: u32 = 1 << 2;
 pub const IBUS_MOD1_MASK: u32 = 1 << 3; // Alt
-// `1 << 4` is Mod2 (NumLock) and must never be treated as a shortcut modifier.
+                                        // `1 << 4` is Mod2 (NumLock) and must never be treated as a shortcut modifier.
 pub const IBUS_MOD3_MASK: u32 = 1 << 5; // Level5 (ISO_Level5_Shift)
 pub const IBUS_MOD4_MASK: u32 = 1 << 6; // Super on X11/GDK
 pub const IBUS_MOD5_MASK: u32 = 1 << 7; // AltGr (ISO_Level3_Shift)
@@ -85,8 +85,8 @@ impl IBusInputPurpose {
     }
 }
 
-pub const ENGINE_BUS_NAME: &str = "org.freedesktop.IBus.MyIme";
-pub const ENGINE_NAME: &str = "my-ime";
+pub const ENGINE_BUS_NAME: &str = "org.freedesktop.IBus.Xuche";
+pub const ENGINE_NAME: &str = "xuche";
 
 /// Tracks a key whose initial press was consumed (`handled == true`) by the IME.
 ///
@@ -262,21 +262,21 @@ pub fn build_ibus_engine_desc() -> zbus::zvariant::Result<Structure<'static>> {
         .add_field("IBusEngineDesc") // 1: s
         .add_field(empty_attachments()) // 2: a{sv}
         .add_field(ENGINE_NAME) // 3: s (name)
-        .add_field("My IME (Korean)") // 4: s (longname)
+        .add_field("Xuche (Korean)") // 4: s (longname)
         .add_field("Modular Korean Hangul Input Method") // 5: s (description)
         .add_field("ko") // 6: s (language)
         .add_field("MIT") // 7: s (license)
-        .add_field("my-ime") // 8: s (author)
+        .add_field("xuche") // 8: s (author)
         .add_field("preferences-desktop-keyboard") // 9: s (icon)
         .add_field("default") // 10: s (layout; matches ibus-hangul and avoids setxkbmap on Wayland)
         .add_field(99u32) // 11: u (rank)
         .add_field("") // 12: s (hotkeys)
         .add_field("한") // 13: s (symbol)
-        .add_field("my-ime-settings") // 14: s (setup)
+        .add_field("xuche-settings") // 14: s (setup)
         .add_field("") // 15: s (layout_variant)
         .add_field("") // 16: s (layout_option)
         .add_field(env!("CARGO_PKG_VERSION")) // 17: s (version)
-        .add_field("my-ime") // 18: s (textdomain)
+        .add_field("xuche") // 18: s (textdomain)
         .add_field("") // 19: s (icon_prop_key)
         .build()
 }
@@ -295,10 +295,10 @@ pub fn build_ibus_component(exec_command: &str) -> zbus::zvariant::Result<Value<
         .add_field("Modular Korean Hangul Input Method") // 4: s (description)
         .add_field(env!("CARGO_PKG_VERSION")) // 5: s (version)
         .add_field("MIT") // 6: s (license)
-        .add_field("my-ime") // 7: s (author)
-        .add_field("https://github.com/my-ime/my-ime") // 8: s (homepage)
+        .add_field("xuche") // 7: s (author)
+        .add_field("https://github.com/fr0mhe11/xuche") // 8: s (homepage)
         .add_field(exec_command.to_string()) // 9: s (exec)
-        .add_field("my-ime") // 10: s (textdomain)
+        .add_field("xuche") // 10: s (textdomain)
         .add_field(observed_paths) // 11: av (observed_paths)
         .add_field(engines) // 12: av (engines)
         .build()?;
@@ -569,7 +569,7 @@ mod tests {
         );
 
         // IBusComponent: (sa{sv}ssssssssavav) — 12 fields
-        let comp_val = build_ibus_component("my-ime-ibus-engine --ibus").expect("IBusComponent");
+        let comp_val = build_ibus_component("xuche-ibus-engine --ibus").expect("IBusComponent");
         assert_eq!(
             comp_val.value_signature().to_string(),
             "(sa{sv}ssssssssavav)"

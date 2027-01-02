@@ -4,14 +4,14 @@
 #include <QString>
 #include <qpa/qplatforminputcontext.h>
 
-#include "my_ime_client.h"
+#include "xuche_client.h"
 
-class MyImeInputContext : public QPlatformInputContext {
+class XucheInputContext : public QPlatformInputContext {
     Q_OBJECT
 
 public:
-    MyImeInputContext();
-    ~MyImeInputContext() override;
+    XucheInputContext();
+    ~XucheInputContext() override;
 
     bool isValid() const override;
     void reset() override;
@@ -21,9 +21,9 @@ public:
     void setFocusObject(QObject *object) override;
 
 private:
-    bool applyResponse(QObject *target, MyImeKeyResponse &resp);
+    bool applyResponse(QObject *target, XucheKeyResponse &resp);
 
-    MyImeClient *client_ = nullptr;
+    XucheClient *client_ = nullptr;
     QPointer<QObject> focus_object_;
     bool has_focus_object_ = false;
     bool level5_held_ = false;

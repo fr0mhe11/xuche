@@ -201,9 +201,7 @@ impl RepeatController {
             return None;
         }
 
-        let elapsed_ms = now
-            .saturating_duration_since(active.pressed_at)
-            .as_millis() as u32;
+        let elapsed_ms = now.saturating_duration_since(active.pressed_at).as_millis() as u32;
         let tick = RepeatTick {
             keycode: active.keycode,
             time: active.wayland_time.wrapping_add(elapsed_ms),
@@ -417,17 +415,35 @@ mod tests {
         };
 
         // Bypassed keys never start local timer.
-        assert_eq!(plan_key_repeat(&KeyResponse::bypass(), 1, true), RepeatAction::Cancel);
-        assert_eq!(plan_key_repeat(&KeyResponse::bypass(), 2, true), RepeatAction::Cancel);
+        assert_eq!(
+            plan_key_repeat(&KeyResponse::bypass(), 1, true),
+            RepeatAction::Cancel
+        );
+        assert_eq!(
+            plan_key_repeat(&KeyResponse::bypass(), 2, true),
+            RepeatAction::Cancel
+        );
 
         // Physical Pressed(1) + handled + repeatable -> StartHandled.
-        assert_eq!(plan_key_repeat(&handled_hangul, 1, true), RepeatAction::StartHandled);
+        assert_eq!(
+            plan_key_repeat(&handled_hangul, 1, true),
+            RepeatAction::StartHandled
+        );
 
         // Compositor Repeated(2) NEVER starts local timer even when handled.
-        assert_eq!(plan_key_repeat(&handled_hangul, 2, true), RepeatAction::Cancel);
+        assert_eq!(
+            plan_key_repeat(&handled_hangul, 2, true),
+            RepeatAction::Cancel
+        );
 
         // Non-repeating key or toggle key -> Cancel.
-        assert_eq!(plan_key_repeat(&handled_hangul, 1, false), RepeatAction::Cancel);
-        assert_eq!(plan_key_repeat(&KeyResponse::handled(), 1, true), RepeatAction::Cancel);
+        assert_eq!(
+            plan_key_repeat(&handled_hangul, 1, false),
+            RepeatAction::Cancel
+        );
+        assert_eq!(
+            plan_key_repeat(&KeyResponse::handled(), 1, true),
+            RepeatAction::Cancel
+        );
     }
 }

@@ -111,13 +111,7 @@ impl XkbHandler {
     }
 
     /// Updates active XKB modifier masks from a Wayland `modifiers` event.
-    pub fn update_mask(
-        &mut self,
-        depressed: u32,
-        latched: u32,
-        locked: u32,
-        group: u32,
-    ) {
+    pub fn update_mask(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
         if let Some(ref mut state) = self.state {
             state.update_mask(depressed, latched, locked, 0, 0, group);
         }
@@ -393,14 +387,15 @@ xkb_keymap {
 
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "my-ime-wayland-xkb-{name}-{}-{id}",
+            "xuche-wayland-xkb-{name}-{}-{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp socket dir");
 
         let running = daemon::start_server(&dir, cfg).expect("start daemon");
-        let mut client = client_sdk::InputClient::with_socket_dir(&dir, protocol::ProtocolKind::Wayland);
+        let mut client =
+            client_sdk::InputClient::with_socket_dir(&dir, protocol::ProtocolKind::Wayland);
         assert!(client.connect().is_ok());
         assert!(client.focus_in());
 
@@ -472,9 +467,27 @@ xkb_keymap {
 
             // Unshifted: `k f s` -> `간`, then UK ISO KEY_102ND (`\`) flushes & bypasses cleanly.
             xkb.update_mask(0, 0, 0, 0);
-            assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("ㄱ"));
-            assert_eq!(send_translated(&xkb, &mut client, KEY_F).1.preedit.as_deref(), Some("가"));
-            assert_eq!(send_translated(&xkb, &mut client, KEY_S).1.preedit.as_deref(), Some("간"));
+            assert_eq!(
+                send_translated(&xkb, &mut client, KEY_K)
+                    .1
+                    .preedit
+                    .as_deref(),
+                Some("ㄱ")
+            );
+            assert_eq!(
+                send_translated(&xkb, &mut client, KEY_F)
+                    .1
+                    .preedit
+                    .as_deref(),
+                Some("가")
+            );
+            assert_eq!(
+                send_translated(&xkb, &mut client, KEY_S)
+                    .1
+                    .preedit
+                    .as_deref(),
+                Some("간")
+            );
             let (t_iso, r_iso) = send_translated(&xkb, &mut client, KEY_102ND);
             assert_eq!(t_iso.keysym, b'\\' as u32);
             assert_eq!(r_iso, protocol::KeyResponse::flush_and_bypass("간".into()));
@@ -601,7 +614,9 @@ xkb_keymap {
         // 1. UK (`gb`) & UK Extended (`gb(extd)`): AltGr+4 (€) and AltGr letter chord
         //    (`gb`: AltGr+a -> æ; `gb(extd)`: AltGr+e -> é) across Dubeolsik & Sebeolsik 390
         //    (where physical KEY_4 normally maps to ㅛ).
-        for (variant, letter_key, expected_sym) in [("", KEY_A, 0x00e6u32), ("extd", KEY_E, 0x00e9u32)] {
+        for (variant, letter_key, expected_sym) in
+            [("", KEY_A, 0x00e6u32), ("extd", KEY_E, 0x00e9u32)]
+        {
             let Some(mut xkb) = XkbHandler::from_rmlvo("gb", variant) else {
                 continue;
             };
@@ -616,21 +631,43 @@ xkb_keymap {
                 initial_mode: protocol::InputMode::Hangul,
                 ..config::Config::default()
             };
-            with_test_daemon(&format!("gb-{variant}-dub"), cfg_dub, |mut client| async move {
-                assert_eq!(send_translated(&xkb, &mut client, KEY_G).1.preedit.as_deref(), Some("ㅎ"));
-                assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("하"));
-                assert_eq!(send_translated(&xkb, &mut client, KEY_S).1.preedit.as_deref(), Some("한"));
+            with_test_daemon(
+                &format!("gb-{variant}-dub"),
+                cfg_dub,
+                |mut client| async move {
+                    assert_eq!(
+                        send_translated(&xkb, &mut client, KEY_G)
+                            .1
+                            .preedit
+                            .as_deref(),
+                        Some("ㅎ")
+                    );
+                    assert_eq!(
+                        send_translated(&xkb, &mut client, KEY_K)
+                            .1
+                            .preedit
+                            .as_deref(),
+                        Some("하")
+                    );
+                    assert_eq!(
+                        send_translated(&xkb, &mut client, KEY_S)
+                            .1
+                            .preedit
+                            .as_deref(),
+                        Some("한")
+                    );
 
-                xkb.update_mask(altgr, 0, 0, 0);
-                let (tl, rl) = send_translated(&xkb, &mut client, letter_key);
-                assert!(tl.modifiers.contains(Modifiers::ALT_GR));
-                assert_eq!(tl.keysym, expected_sym);
-                assert_eq!(rl, protocol::KeyResponse::flush_and_bypass("한".into()));
+                    xkb.update_mask(altgr, 0, 0, 0);
+                    let (tl, rl) = send_translated(&xkb, &mut client, letter_key);
+                    assert!(tl.modifiers.contains(Modifiers::ALT_GR));
+                    assert_eq!(tl.keysym, expected_sym);
+                    assert_eq!(rl, protocol::KeyResponse::flush_and_bypass("한".into()));
 
-                let (t4, r4) = send_translated(&xkb, &mut client, KEY_4);
-                assert_eq!(t4.keysym, 0x20ac); // €
-                assert_eq!(r4, protocol::KeyResponse::bypass());
-            })
+                    let (t4, r4) = send_translated(&xkb, &mut client, KEY_4);
+                    assert_eq!(t4.keysym, 0x20ac); // €
+                    assert_eq!(r4, protocol::KeyResponse::bypass());
+                },
+            )
             .await;
 
             // Sebeolsik 390: physical KEY_4 is ㅛ, but AltGr+4 (€) must flush & bypass cleanly.
@@ -642,16 +679,32 @@ xkb_keymap {
                 initial_mode: protocol::InputMode::Hangul,
                 ..config::Config::default()
             };
-            with_test_daemon(&format!("gb-{variant}-390"), cfg_390, |mut client| async move {
-                assert_eq!(send_translated(&xkb_390, &mut client, KEY_K).1.preedit.as_deref(), Some("ㄱ"));
-                assert_eq!(send_translated(&xkb_390, &mut client, KEY_F).1.preedit.as_deref(), Some("가"));
+            with_test_daemon(
+                &format!("gb-{variant}-390"),
+                cfg_390,
+                |mut client| async move {
+                    assert_eq!(
+                        send_translated(&xkb_390, &mut client, KEY_K)
+                            .1
+                            .preedit
+                            .as_deref(),
+                        Some("ㄱ")
+                    );
+                    assert_eq!(
+                        send_translated(&xkb_390, &mut client, KEY_F)
+                            .1
+                            .preedit
+                            .as_deref(),
+                        Some("가")
+                    );
 
-                xkb_390.update_mask(altgr, 0, 0, 0);
-                let (t4, r4) = send_translated(&xkb_390, &mut client, KEY_4);
-                assert!(t4.modifiers.contains(Modifiers::ALT_GR));
-                assert_eq!(t4.keysym, 0x20ac); // €
-                assert_eq!(r4, protocol::KeyResponse::flush_and_bypass("가".into()));
-            })
+                    xkb_390.update_mask(altgr, 0, 0, 0);
+                    let (t4, r4) = send_translated(&xkb_390, &mut client, KEY_4);
+                    assert!(t4.modifiers.contains(Modifiers::ALT_GR));
+                    assert_eq!(t4.keysym, 0x20ac); // €
+                    assert_eq!(r4, protocol::KeyResponse::flush_and_bypass("가".into()));
+                },
+            )
             .await;
         }
 
@@ -667,8 +720,20 @@ xkb_keymap {
                 ..config::Config::default()
             };
             with_test_daemon("us-intl-altgr", cfg, |mut client| async move {
-                assert_eq!(send_translated(&xkb, &mut client, KEY_R).1.preedit.as_deref(), Some("ㄱ"));
-                assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("가"));
+                assert_eq!(
+                    send_translated(&xkb, &mut client, KEY_R)
+                        .1
+                        .preedit
+                        .as_deref(),
+                    Some("ㄱ")
+                );
+                assert_eq!(
+                    send_translated(&xkb, &mut client, KEY_K)
+                        .1
+                        .preedit
+                        .as_deref(),
+                    Some("가")
+                );
 
                 xkb.update_mask(altgr, 0, 0, 0);
                 let (te, re) = send_translated(&xkb, &mut client, KEY_E);
@@ -697,9 +762,27 @@ xkb_keymap {
             };
             with_test_daemon("us-colemak", cfg, |mut client| async move {
                 // Physical KEY_R ('p'), KEY_K ('n'), KEY_S ('r') -> "간"
-                assert_eq!(send_translated(&xkb, &mut client, KEY_R).1.preedit.as_deref(), Some("ㄱ"));
-                assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("가"));
-                assert_eq!(send_translated(&xkb, &mut client, KEY_S).1.preedit.as_deref(), Some("간"));
+                assert_eq!(
+                    send_translated(&xkb, &mut client, KEY_R)
+                        .1
+                        .preedit
+                        .as_deref(),
+                    Some("ㄱ")
+                );
+                assert_eq!(
+                    send_translated(&xkb, &mut client, KEY_K)
+                        .1
+                        .preedit
+                        .as_deref(),
+                    Some("가")
+                );
+                assert_eq!(
+                    send_translated(&xkb, &mut client, KEY_S)
+                        .1
+                        .preedit
+                        .as_deref(),
+                    Some("간")
+                );
 
                 // Colemak maps physical CapsLock (evdev 58) to BackSpace (0xff08): 간 -> 가
                 const KEY_CAPSLOCK: u32 = 58;
@@ -726,8 +809,20 @@ xkb_keymap {
                 ..config::Config::default()
             };
             with_test_daemon("us-dvp-dub", cfg_dub, |mut client| async move {
-                assert_eq!(send_translated(&xkb, &mut client, KEY_R).1.preedit.as_deref(), Some("ㄱ"));
-                assert_eq!(send_translated(&xkb, &mut client, KEY_K).1.preedit.as_deref(), Some("가"));
+                assert_eq!(
+                    send_translated(&xkb, &mut client, KEY_R)
+                        .1
+                        .preedit
+                        .as_deref(),
+                    Some("ㄱ")
+                );
+                assert_eq!(
+                    send_translated(&xkb, &mut client, KEY_K)
+                        .1
+                        .preedit
+                        .as_deref(),
+                    Some("가")
+                );
                 // Physical KEY_1 on DVP emits '&', which Dubeolsik does not consume -> flush & bypass.
                 let (t1, r1) = send_translated(&xkb, &mut client, KEY_1);
                 assert_eq!(t1.keysym, b'&' as u32);
