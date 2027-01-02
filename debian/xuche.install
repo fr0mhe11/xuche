@@ -1,0 +1,11 @@
+usr/bin/xuche
+usr/bin/xuche-daemon
+usr/bin/xuche-wayland
+usr/bin/xuche-xim
+usr/bin/xuche-ibus
+usr/bin/xuche-ibus-engine
+usr/bin/xuche-output-cli
+usr/bin/xuche-tray
+usr/lib/*/libxuche_client.so.0
+usr/share/ibus/component/xuche.xml
+usr/share/applications/xuche-kde.desktop

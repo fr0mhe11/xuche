@@ -15,6 +15,7 @@ use crate::process::running_frontends;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
     Ok,
+    OkWarn,
     Warn,
     Fail,
 }
@@ -23,6 +24,7 @@ impl Level {
     const fn tag(self) -> &'static str {
         match self {
             Self::Ok => "[OK]  ",
+            Self::OkWarn => "[OK - warn]",
             Self::Warn => "[WARN]",
             Self::Fail => "[FAIL]",
         }
@@ -44,7 +46,7 @@ impl Report {
 
     fn record(&mut self, level: Level, label: &str, detail: &str) {
         match level {
-            Level::Ok => {}
+            Level::Ok | Level::OkWarn => {}
             Level::Warn => self.warnings += 1,
             Level::Fail => self.failures += 1,
         }
@@ -359,21 +361,55 @@ fn check_gnome_ibus(report: &mut Report, session: &str) {
     }
 
     if session.eq_ignore_ascii_case("wayland") {
-        for var in ["GTK_IM_MODULE", "QT_IM_MODULE"] {
-            if let Ok(val) = env::var(var) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    report.record(
-                        Level::Warn,
-                        var,
-                        &format!(
-                            "'{trimmed}' is set globally on GNOME Wayland (unset to avoid ibus-daemon split-brain)"
-                        ),
-                    );
-                }
+        for var in ["GTK_IM_MODULE", "QT_IM_MODULE", "QT_IM_MODULES"] {
+            let val = env::var(var).ok();
+            if let Some((lvl, msg)) = eval_gnome_wayland_im_env(var, val.as_deref()) {
+                report.record(lvl, var, &msg);
             }
         }
     }
+}
+
+fn eval_gnome_wayland_im_env(var: &str, val: Option<&str>) -> Option<(Level, String)> {
+    let trimmed = val.map(str::trim).filter(|s| !s.is_empty())?;
+    if var == "QT_IM_MODULES" {
+        let tokens: Vec<&str> = trimmed
+            .split(';')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        let all_wayland_or_ibus = tokens
+            .iter()
+            .all(|t| t.eq_ignore_ascii_case("wayland") || t.eq_ignore_ascii_case("ibus"));
+        let has_ibus = tokens.iter().any(|t| t.eq_ignore_ascii_case("ibus"));
+        if all_wayland_or_ibus {
+            if has_ibus {
+                return Some((
+                    Level::OkWarn,
+                    format!(
+                        "'{trimmed}' works via GNOME ibus-daemon, though unset (Wayland text-input) is the recommended default"
+                    ),
+                ));
+            }
+            return None;
+        }
+    } else if trimmed.eq_ignore_ascii_case("ibus") {
+        return Some((
+            Level::OkWarn,
+            "'ibus' works via GNOME ibus-daemon, though unset (Wayland text-input) is the recommended default"
+                .to_string(),
+        ));
+    }
+
+    Some((
+        Level::Warn,
+        format!(
+            "'{trimmed}' is set globally on GNOME Wayland (unset to avoid ibus-daemon split-brain)"
+        ),
+    ))
 }
 
 fn eval_xmodifiers(val: Option<&str>) -> (Level, String) {
@@ -523,6 +559,48 @@ mod tests {
         assert_eq!(
             eval_x11_im_module("QT_IM_MODULES", Some("xuche")).0,
             Level::Ok
+        );
+    }
+
+    #[test]
+    fn gnome_wayland_im_env_marks_ibus_as_ok_warn_and_others_as_warn() {
+        assert!(eval_gnome_wayland_im_env("GTK_IM_MODULE", None).is_none());
+        assert_eq!(
+            eval_gnome_wayland_im_env("GTK_IM_MODULE", Some("ibus"))
+                .unwrap()
+                .0,
+            Level::OkWarn
+        );
+        assert_eq!(
+            eval_gnome_wayland_im_env("QT_IM_MODULE", Some("ibus"))
+                .unwrap()
+                .0,
+            Level::OkWarn
+        );
+        assert_eq!(
+            eval_gnome_wayland_im_env("QT_IM_MODULES", Some("ibus"))
+                .unwrap()
+                .0,
+            Level::OkWarn
+        );
+        assert_eq!(
+            eval_gnome_wayland_im_env("QT_IM_MODULES", Some("wayland;ibus"))
+                .unwrap()
+                .0,
+            Level::OkWarn
+        );
+        assert!(eval_gnome_wayland_im_env("QT_IM_MODULES", Some("wayland")).is_none());
+        assert_eq!(
+            eval_gnome_wayland_im_env("GTK_IM_MODULE", Some("xuche"))
+                .unwrap()
+                .0,
+            Level::Warn
+        );
+        assert_eq!(
+            eval_gnome_wayland_im_env("QT_IM_MODULES", Some("wayland;xuche"))
+                .unwrap()
+                .0,
+            Level::Warn
         );
     }
 }

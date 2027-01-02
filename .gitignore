@@ -1,3 +1,7 @@
 /target/
 /reference/
+/dist/
 frontends/*/build/
+frontends/*/build-pkg/
+**/__pycache__/
+*.pyc

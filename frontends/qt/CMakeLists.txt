@@ -36,8 +36,12 @@ set_target_properties(xucheplatforminputcontextplugin PROPERTIES
     PREFIX "lib"
     OUTPUT_NAME "xucheplatforminputcontextplugin"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/platforminputcontexts"
-    BUILD_RPATH "${XUCHE_LIB_ABS}"
 )
+if(NOT CMAKE_SKIP_BUILD_RPATH)
+    set_target_properties(xucheplatforminputcontextplugin PROPERTIES
+        BUILD_RPATH "${XUCHE_LIB_ABS}"
+    )
+endif()
 
 target_include_directories(xucheplatforminputcontextplugin PRIVATE
     "${FFI_INCLUDE_DIR}"

@@ -1,0 +1,32 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/architecture.mk
+
+export DH_VERBOSE = 1
+XUCHE_CARGO_FLAGS ?= --release --locked
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) \
+		PREFIX=/usr \
+		LIBDIR=/usr/lib/$(DEB_HOST_MULTIARCH) \
+		CARGO_FLAGS="$(XUCHE_CARGO_FLAGS)" \
+		XUCHE_SONAME=libxuche_client.so.0 \
+		XUCHE_NO_RPATH=1 \
+		build
+
+override_dh_auto_install:
+	$(MAKE) \
+		DESTDIR=$(CURDIR)/debian/tmp \
+		PREFIX=/usr \
+		LIBDIR=/usr/lib/$(DEB_HOST_MULTIARCH) \
+		install
+
+override_dh_auto_clean:
+	$(MAKE) clean
+	rm -rf debian/tmp
+
+override_dh_dwz:
+	# Rust/C++ release artifacts built without DWARF do not need dwz.

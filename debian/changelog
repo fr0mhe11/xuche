@@ -1,0 +1,6 @@
+xuche (0.1.0-1) unstable; urgency=medium
+
+  * Initial Debian/Ubuntu packaging for core daemon, frontends, GTK3/GTK4/Qt6
+    IM modules, settings GUI, and C-ABI development files.
+
+ -- xuche contributors <xuche@users.noreply.github.com>  Sat, 02 Jan 2027 22:55:00 +0900

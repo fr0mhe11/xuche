@@ -1,0 +1,75 @@
+Source: xuche
+Section: utils
+Priority: optional
+Maintainer: xuche contributors <xuche@users.noreply.github.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo,
+ rustc,
+ cmake (>= 3.16),
+ pkg-config,
+ libgtk-3-dev,
+ libgtk-4-dev,
+ qt6-base-dev,
+ qt6-base-private-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/fr0mhe11/xuche
+Rules-Requires-Root: no
+
+Package: xuche
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends:
+ xuche-gtk3 (= ${binary:Version}),
+ xuche-gtk4 (= ${binary:Version}),
+ xuche-qt6 (= ${binary:Version}),
+ xuche-settings (>= ${source:Version})
+Description: Modular Korean Hangul Input Method for Linux (core)
+ xuche is a modular, init-system-agnostic Korean Hangul input method written in
+ Rust with a thin-client / central-daemon architecture.
+ .
+ This core package provides the central daemon, CLI manager, Wayland (KWin v1
+ and wlroots v2), GNOME native IBus engine, standalone IBus/Flatpak portal,
+ XIM 1.0 frontend, system tray indicator, and libxuche_client runtime library.
+
+Package: xuche-gtk3
+Architecture: any
+Depends: xuche (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: GTK3 input method module for xuche
+ Native GTK3 thin-client IM module (im-xuche.so) connecting directly to
+ xuche-daemon via libxuche_client.so.0.
+
+Package: xuche-gtk4
+Architecture: any
+Depends: xuche (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: GTK4 input method module for xuche
+ Native GTK4 GIO thin-client IM module (libim-xuche.so) connecting directly to
+ xuche-daemon via libxuche_client.so.0.
+
+Package: xuche-qt6
+Architecture: any
+Depends: xuche (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: Qt6 platform input context plugin for xuche
+ Native Qt6 QPlatformInputContext plugin (libxucheplatforminputcontextplugin.so)
+ connecting directly to xuche-daemon via libxuche_client.so.0.
+
+Package: xuche-settings
+Architecture: all
+Depends:
+ xuche (>= ${source:Version}),
+ python3,
+ python3-gi,
+ gir1.2-gtk-4.0,
+ gir1.2-adw-1,
+ ${misc:Depends}
+Description: GTK4 + Libadwaita settings GUI for xuche
+ Graphical configuration tool (org.xuche.Settings) for xuche Hangul layouts,
+ toggle keys, mode scope, and daemon lifecycle control.
+
+Package: xuche-dev
+Section: libdevel
+Architecture: any
+Depends: xuche (= ${binary:Version}), ${misc:Depends}
+Description: Development headers and library symlink for libxuche_client
+ C-ABI header (xuche_client.h) and unversioned libxuche_client.so symlink for
+ building thin-client input method modules against libxuche_client.
