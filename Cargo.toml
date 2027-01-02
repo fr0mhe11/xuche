@@ -8,6 +8,7 @@ members = [
     "crates/client-sdk",
     "crates/cli",
     "crates/output-cli",
+    "crates/output-tray",
     "crates/frontend-wayland",
     "crates/frontend-ibus",
     "crates/frontend-ibus-engine",

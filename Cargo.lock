@@ -519,6 +519,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "output-tray"
+version = "0.1.0"
+dependencies = [
+ "client-sdk",
+ "config",
+ "daemon",
+ "protocol",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

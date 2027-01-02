@@ -1,0 +1,18 @@
+[package]
+name = "output-tray"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "xuche-tray"
+path = "src/main.rs"
+
+[dependencies]
+client-sdk.workspace = true
+protocol.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "sync", "signal", "time"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+config.workspace = true
+daemon = { path = "../daemon" }
