@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod input;
+pub mod multi;
 pub mod output;
 
 pub use control::{
@@ -9,6 +10,7 @@ pub use control::{
     DEFAULT_CONTROL_TIMEOUT,
 };
 pub use input::{InputClient, DEFAULT_IO_TIMEOUT};
+pub use multi::MultiContextClient;
 pub use output::OutputSubscriber;
 
 use protocol::ProtocolError;

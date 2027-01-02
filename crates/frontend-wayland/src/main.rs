@@ -3,19 +3,21 @@
 
 mod log;
 mod repeat;
+mod toplevel;
 mod v1;
 mod v2;
 mod xkb;
 
+use std::collections::HashMap;
 use std::env;
 use std::io::ErrorKind;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use client_sdk::InputClient;
+use client_sdk::MultiContextClient;
 use protocol::{KeyResponse, ProtocolKind};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use wayland_client::backend::WaylandError;
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::protocol::wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
@@ -37,9 +39,16 @@ use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::{
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
+    self, ZwlrForeignToplevelHandleV1,
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
+    self, ZwlrForeignToplevelManagerV1,
+};
 
 use crate::log::{log_debug, log_error, log_info, log_warn};
 use crate::repeat::{plan_key_repeat, RepeatAction, RepeatController, RepeatTick};
+use crate::toplevel::{parse_activated_state, ContextRouter, ToplevelId};
 use crate::v1::V1State;
 use crate::v2::V2State;
 use crate::xkb::XkbHandler;
@@ -81,6 +90,7 @@ struct DiscoveredGlobals {
     im_v1: Option<ZwpInputMethodV1>,
     im_manager_v2: Option<ZwpInputMethodManagerV2>,
     vk_manager_v1: Option<ZwpVirtualKeyboardManagerV1>,
+    foreign_toplevel_global: Option<(u32, u32)>,
 }
 
 enum ActiveBackend {
@@ -92,9 +102,11 @@ enum ActiveBackend {
 pub(crate) struct AppState {
     globals: DiscoveredGlobals,
     backend: ActiveBackend,
+    foreign_toplevel_mgr: Option<ZwlrForeignToplevelManagerV1>,
+    toplevel_handles: HashMap<ObjectId, (ToplevelId, ZwlrForeignToplevelHandleV1)>,
     xkb: XkbHandler,
     repeat: RepeatController,
-    client: InputClient,
+    router: ContextRouter<MultiContextClient>,
     should_exit: bool,
 }
 
@@ -103,9 +115,11 @@ impl AppState {
         Self {
             globals: DiscoveredGlobals::default(),
             backend: ActiveBackend::None,
+            foreign_toplevel_mgr: None,
+            toplevel_handles: HashMap::new(),
             xkb: XkbHandler::new(),
             repeat: RepeatController::new(),
-            client: InputClient::new(ProtocolKind::Wayland),
+            router: ContextRouter::new(MultiContextClient::new(ProtocolKind::Wayland)),
             should_exit: false,
         }
     }
@@ -113,6 +127,7 @@ impl AppState {
     fn init_backend(
         &mut self,
         pref: ProtocolPreference,
+        registry: &WlRegistry,
         qh: &QueueHandle<Self>,
     ) -> Result<&'static str, String> {
         let has_v2 = self.globals.seat.is_some()
@@ -162,6 +177,23 @@ impl AppState {
                 return Err("missing v2 globals".to_string());
             };
             self.backend = ActiveBackend::V2(V2State::new(seat, im_mgr, vk_mgr, qh));
+            if let Some((name, version)) = self.globals.foreign_toplevel_global {
+                let bound_version = version.min(3);
+                let mgr = registry.bind::<ZwlrForeignToplevelManagerV1, _, _>(
+                    name,
+                    bound_version,
+                    qh,
+                    (),
+                );
+                self.foreign_toplevel_mgr = Some(mgr);
+                log_info!(
+                    "v2: bound zwlr_foreign_toplevel_manager_v1 (v{bound_version}) for per-window contexts"
+                );
+            } else {
+                log_info!(
+                    "v2: zwlr_foreign_toplevel_manager_v1 unavailable; using single fallback context"
+                );
+            }
             Ok("zwp_input_method_v2")
         } else {
             let Some(im_v1) = self.globals.im_v1.take() else {
@@ -185,6 +217,17 @@ impl AppState {
             ActiveBackend::V1(ref v1) => v1.is_sensitive(),
             ActiveBackend::V2(ref v2) => v2.is_sensitive(),
             ActiveBackend::None => false,
+        }
+    }
+
+    /// Reconciles active daemon context after `foreign_toplevel` changes while IM is active.
+    fn reconcile_context(&mut self) {
+        if let Some(flush) = self.router.reconcile_context() {
+            if let ActiveBackend::V2(ref mut v2) = self.backend {
+                if !v2.is_sensitive() {
+                    v2.apply_response(&flush);
+                }
+            }
         }
     }
 
@@ -214,6 +257,10 @@ impl AppState {
             return;
         }
 
+        // Ensure any toplevel switch queued earlier in this dispatch batch takes effect
+        // before sending this key event to `xuche-daemon`.
+        self.reconcile_context();
+
         let Some(translated) = self.xkb.translate_key(wayland_keycode, pressed) else {
             if pressed {
                 self.cancel_repeat();
@@ -227,7 +274,7 @@ impl AppState {
         // events to `xuche-daemon`; treat as `KeyResponse::bypass()` and forward
         // `raw_state` verbatim without starting local repeat.
         let (resp, daemon_disconnected) = resolve_key_response(sensitive, || {
-            let resp = self.client.key_event(
+            let resp = self.router.key_event(
                 translated.keycode,
                 translated.keysym,
                 translated.modifiers,
@@ -235,7 +282,7 @@ impl AppState {
             );
             // Clear stale preedit ONLY on actual daemon disconnect (Fail-Open),
             // never on normal modifier-only bypasses (e.g. Shift for ㄲ).
-            (resp, !self.client.is_connected())
+            (resp, !self.router.is_connected())
         });
 
         if !sensitive {
@@ -302,18 +349,20 @@ impl AppState {
             return;
         }
 
+        self.reconcile_context();
+
         let Some(translated) = self.xkb.translate_key(tick.keycode, true) else {
             self.cancel_repeat();
             return;
         };
 
-        let resp = self.client.key_event(
+        let resp = self.router.key_event(
             translated.keycode,
             translated.keysym,
             translated.modifiers,
             true,
         );
-        let daemon_disconnected = !self.client.is_connected();
+        let daemon_disconnected = !self.router.is_connected();
 
         match self.backend {
             ActiveBackend::V1(ref mut v1) => {
@@ -413,6 +462,11 @@ impl Dispatch<WlRegistry, ()> for AppState {
                     let im = registry.bind::<ZwpInputMethodV1, _, _>(name, version.min(1), qh, ());
                     state.globals.im_v1 = Some(im);
                 }
+                s if s == ZwlrForeignToplevelManagerV1::interface().name
+                    && state.globals.foreign_toplevel_global.is_none() =>
+                {
+                    state.globals.foreign_toplevel_global = Some((name, version));
+                }
                 _ => {}
             }
         }
@@ -467,6 +521,83 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for AppState {
     }
 }
 
+// --- zwlr_foreign_toplevel_manager_v1 (per-window context routing for v2) ---
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for AppState {
+    event_created_child!(AppState, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ())
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
+                let tid = state.router.on_toplevel_created();
+                state
+                    .toplevel_handles
+                    .insert(toplevel.id(), (tid, toplevel));
+            }
+            zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                log_info!(
+                    "v2: zwlr_foreign_toplevel_manager_v1 finished; falling back to single context"
+                );
+                for (_, (_, handle)) in state.toplevel_handles.drain() {
+                    handle.destroy();
+                }
+                state.foreign_toplevel_mgr = None;
+                state.router.on_manager_finished();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                if let Some(&(tid, _)) = state.toplevel_handles.get(&proxy.id()) {
+                    state.router.on_toplevel_app_id(tid, app_id);
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw_states } => {
+                if let Some(&(tid, _)) = state.toplevel_handles.get(&proxy.id()) {
+                    state
+                        .router
+                        .on_toplevel_state(tid, parse_activated_state(&raw_states));
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Done => {
+                if let Some(&(tid, _)) = state.toplevel_handles.get(&proxy.id()) {
+                    state.router.on_toplevel_done(tid);
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                if let Some((tid, handle)) = state.toplevel_handles.remove(&proxy.id()) {
+                    handle.destroy();
+                    state.router.on_toplevel_closed(tid);
+                } else {
+                    proxy.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // --- zwp_input_method_v1 (KDE KWin) ---
 
 impl Dispatch<ZwpInputMethodV1, ()> for AppState {
@@ -486,13 +617,13 @@ impl Dispatch<ZwpInputMethodV1, ()> for AppState {
             zwp_input_method_v1::Event::Activate { id } => {
                 state.cancel_repeat();
                 if let ActiveBackend::V1(ref mut v1) = state.backend {
-                    v1.on_activate(id, qh, &mut state.client);
+                    v1.on_activate(id, qh, &mut state.router);
                 }
             }
             zwp_input_method_v1::Event::Deactivate { context } => {
                 state.cancel_repeat();
                 if let ActiveBackend::V1(ref mut v1) = state.backend {
-                    v1.on_deactivate(context, &mut state.client);
+                    v1.on_deactivate(context, &mut state.router);
                 }
             }
             _ => {}
@@ -520,12 +651,12 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for AppState {
                 // deletes a character on BackSpace/Arrow, which would kill key repeat
                 // before the repeat delay elapses (matching `reference/kime`).
                 if let ActiveBackend::V1(ref mut v1) = state.backend {
-                    v1.on_reset(&mut state.client);
+                    v1.on_reset(&mut state.router);
                 }
             }
             zwp_input_method_context_v1::Event::ContentType { hint, purpose } => {
                 let became_sensitive = if let ActiveBackend::V1(ref mut v1) = state.backend {
-                    v1.on_content_type(hint, purpose, &mut state.client)
+                    v1.on_content_type(hint, purpose, &mut state.router)
                 } else {
                     false
                 };
@@ -637,7 +768,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for AppState {
             }
             zwp_input_method_v2::Event::Done => {
                 let should_cancel = if let ActiveBackend::V2(ref mut v2) = state.backend {
-                    v2.on_done(&mut state.client)
+                    v2.on_done(&mut state.router)
                 } else {
                     false
                 };
@@ -758,6 +889,12 @@ fn run_event_loop(
             break;
         }
 
+        // Batch-boundary context reconciliation: handles reverse-order races where
+        // `v2 Activate` arrived before `foreign_toplevel State(Activated) + Done`,
+        // while avoiding spurious Fallback hops when `[toplevel switch, v2 Deactivate]`
+        // arrive in the same Wayland read batch.
+        state.reconcile_context();
+
         let now = Instant::now();
         state.poll_deferred_preedit(now);
         if let Some(tick) = state.repeat.poll_due(now) {
@@ -833,7 +970,7 @@ fn main() -> ExitCode {
     let qh = event_queue.handle();
 
     let mut state = AppState::new();
-    let _registry = display.get_registry(&qh, ());
+    let registry = display.get_registry(&qh, ());
 
     if let Err(err) = event_queue.roundtrip(&mut state) {
         log_error!("initial Wayland registry roundtrip failed: {err}");
@@ -841,12 +978,21 @@ fn main() -> ExitCode {
     }
 
     let pref = ProtocolPreference::from_env();
-    match state.init_backend(pref, &qh) {
+    match state.init_backend(pref, &registry, &qh) {
         Ok(protocol_name) => {
             log_info!("selected Wayland backend: {protocol_name} (pref={pref:?})");
         }
         Err(err) => {
             log_error!("{err}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // Populate already-open toplevels and their initial `Activated` state before
+    // entering the main loop so the very first `v2 Activate` maps to the active window.
+    if state.foreign_toplevel_mgr.is_some() {
+        if let Err(err) = event_queue.roundtrip(&mut state) {
+            log_error!("initial foreign_toplevel roundtrip failed: {err}");
             return ExitCode::FAILURE;
         }
     }

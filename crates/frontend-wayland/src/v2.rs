@@ -3,7 +3,6 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-use client_sdk::InputClient;
 use protocol::KeyResponse;
 use wayland_client::protocol::wl_keyboard::KeymapFormat;
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -18,6 +17,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboar
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
 use crate::log::{log_debug, log_info, log_warn};
+use crate::toplevel::ImeClient;
 use crate::xkb::XkbHandler;
 use crate::AppState;
 
@@ -396,7 +396,7 @@ impl V2State {
     ///
     /// Returns `true` if key repeat must be cancelled (on deactivate or transition
     /// into a password/PIN field).
-    pub fn on_done(&mut self, client: &mut InputClient) -> bool {
+    pub fn on_done(&mut self, client: &mut impl ImeClient) -> bool {
         self.serial = self.serial.wrapping_add(1);
         let was_sensitive = self.sensitive_content;
         let tr = self.pending.take(self.active, was_sensitive);

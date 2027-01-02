@@ -1,6 +1,5 @@
 //! KDE KWin `zwp_input_method_v1` backend.
 
-use client_sdk::InputClient;
 use protocol::KeyResponse;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::{Proxy, QueueHandle};
@@ -8,6 +7,7 @@ use wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v
 use wayland_protocols::wp::input_method::zv1::client::zwp_input_method_v1::ZwpInputMethodV1;
 
 use crate::log::log_info;
+use crate::toplevel::ImeClient;
 use crate::AppState;
 
 /// `ZWP_TEXT_INPUT_V1_PREEDIT_STYLE_UNDERLINE` (from `text-input-unstable-v1`).
@@ -59,7 +59,7 @@ impl V1State {
         &mut self,
         ctx: ZwpInputMethodContextV1,
         qh: &QueueHandle<AppState>,
-        client: &mut InputClient,
+        client: &mut impl ImeClient,
     ) {
         self.release_keyboard();
         self.sensitive_content = false;
@@ -89,7 +89,7 @@ impl V1State {
     /// We intentionally do NOT emit `ctx.commit_string` here because `preedit_string`
     /// already supplies the `commit` fallback string (matching `text-input-unstable-v1`
     /// and `reference/kime`), avoiding double-commits on focus loss.
-    pub fn on_deactivate(&mut self, ctx: ZwpInputMethodContextV1, client: &mut InputClient) {
+    pub fn on_deactivate(&mut self, ctx: ZwpInputMethodContextV1, client: &mut impl ImeClient) {
         let _ = client.focus_out();
         self.sensitive_content = false;
         self.last_preedit.clear();
@@ -106,7 +106,12 @@ impl V1State {
     ///
     /// Returns `true` if the field transitioned into a sensitive (password/hidden)
     /// state so the caller cancels any active repeat timer.
-    pub fn on_content_type(&mut self, hint: u32, purpose: u32, client: &mut InputClient) -> bool {
+    pub fn on_content_type(
+        &mut self,
+        hint: u32,
+        purpose: u32,
+        client: &mut impl ImeClient,
+    ) -> bool {
         let was_sensitive = self.sensitive_content;
         let now_sensitive = is_sensitive_content_v1(hint, purpose);
         self.sensitive_content = now_sensitive;
@@ -126,7 +131,7 @@ impl V1State {
     ///
     /// The client already cleared/committed its own preedit (e.g. mouse click),
     /// so we only reset daemon state without emitting a duplicate `commit_string`.
-    pub fn on_reset(&mut self, client: &mut InputClient) {
+    pub fn on_reset(&mut self, client: &mut impl ImeClient) {
         let _ = client.reset();
         self.last_preedit.clear();
     }
@@ -226,7 +231,7 @@ impl V1State {
 
 /// Flushes the previous context's daemon composition before destroying it when KWin
 /// sends consecutive `Activate` events without an intervening `Deactivate`.
-fn transition_activate<F: FnOnce()>(had_prev: bool, destroy_prev: F, client: &mut InputClient) {
+fn transition_activate<F: FnOnce()>(had_prev: bool, destroy_prev: F, client: &mut impl ImeClient) {
     if had_prev {
         let _ = client.focus_out();
         destroy_prev();
@@ -237,6 +242,7 @@ fn transition_activate<F: FnOnce()>(had_prev: bool, destroy_prev: F, client: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use client_sdk::InputClient;
     use protocol::paths::input_socket_path;
     use protocol::{read_ndjson, write_ndjson, InputRequest, InputResponse, ProtocolKind};
     use std::fs;
