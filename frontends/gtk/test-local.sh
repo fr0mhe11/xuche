@@ -8,6 +8,7 @@ GTK3_SO="${SCRIPT_DIR}/build/gtk3/im-my-ime.so"
 GTK4_DIR="${SCRIPT_DIR}/build/gtk4"
 GTK4_SO="${GTK4_DIR}/libim-my-ime.so"
 GTK3_CACHE="/tmp/my-ime-gtk3.immodules"
+GTK4_PATH_ROOT="/tmp/my-ime-gtk4-path"
 
 find_gtk3_query_bin() {
     if command -v gtk-query-immodules-3.0-64 >/dev/null 2>&1; then
@@ -32,12 +33,21 @@ generate_gtk3_cache() {
     "${query_bin}" "${GTK3_SO}" > "${GTK3_CACHE}"
 }
 
+stage_gtk4_path() {
+    if [ ! -f "${GTK4_SO}" ]; then
+        echo "Error: ${GTK4_SO} not found. Run: make -C frontends/gtk gtk4" >&2
+        exit 1
+    fi
+    mkdir -p "${GTK4_PATH_ROOT}/4.0.0/immodules"
+    ln -sf "${GTK4_SO}" "${GTK4_PATH_ROOT}/4.0.0/immodules/libim-my-ime.so"
+}
+
 usage() {
     cat <<EOF
 Usage:
   $0 --gtk3 <command...>   Generate ${GTK3_CACHE} and run a GTK3 app with GTK_IM_MODULE=my-ime
-  $0 --gtk4 <command...>   Run a GTK4 app with GIO_EXTRA_MODULES=${GTK4_DIR} GTK_IM_MODULE=my-ime
-  $0                       Generate ${GTK3_CACHE} (if built) and print manual test commands
+  $0 --gtk4 <command...>   Stage ${GTK4_PATH_ROOT} and run a GTK4 app with GTK_PATH & GTK_IM_MODULE=my-ime
+  $0                       Generate ${GTK3_CACHE} / ${GTK4_PATH_ROOT} (if built) and print manual test commands
 
 Prerequisites:
   1. Start daemon: ./target/release/my-ime-daemon
@@ -65,11 +75,9 @@ case "${1:-}" in
             usage >&2
             exit 1
         fi
-        if [ ! -f "${GTK4_SO}" ]; then
-            echo "Error: ${GTK4_SO} not found. Run: make -C frontends/gtk gtk4" >&2
-            exit 1
-        fi
-        exec env GIO_EXTRA_MODULES="${GTK4_DIR}" GTK_IM_MODULE=my-ime "$@"
+        stage_gtk4_path
+        COMBINED_GTK_PATH="${GTK4_PATH_ROOT}${GTK_PATH:+:${GTK_PATH}}"
+        exec env GTK_PATH="${COMBINED_GTK_PATH}" GTK_IM_MODULE=my-ime "$@"
         ;;
     "")
         if [ -f "${GTK3_SO}" ]; then
@@ -79,8 +87,10 @@ case "${1:-}" in
             echo "  GTK_IM_MODULE_FILE=${GTK3_CACHE} GTK_IM_MODULE=my-ime <gtk3-app>"
         fi
         if [ -f "${GTK4_SO}" ]; then
+            stage_gtk4_path
+            echo "Staged isolated GTK4 module path: ${GTK4_PATH_ROOT}"
             echo "Run GTK4 app:"
-            echo "  GIO_EXTRA_MODULES=${GTK4_DIR} GTK_IM_MODULE=my-ime <gtk4-app>"
+            echo "  GTK_PATH=${GTK4_PATH_ROOT} GTK_IM_MODULE=my-ime <gtk4-app>"
         fi
         ;;
     *)
