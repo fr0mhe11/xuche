@@ -9,19 +9,16 @@ mod subscriber;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use protocol::paths::default_socket_dir;
 use protocol::InputMode;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 use zbus::Connection;
 
 use crate::menu::{DBusMenu, MENU_OBJECT_PATH};
-use crate::sni::{
-    register_with_watcher, watch_watcher_owner, ModeState, StatusNotifierItem, SNI_OBJECT_PATH,
-};
-use crate::subscriber::DaemonSubscriber;
+use crate::sni::{spawn_watcher_registration, ModeState, StatusNotifierItem, SNI_OBJECT_PATH};
+use crate::subscriber::spawn_daemon_subscriber;
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -67,7 +64,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let shutdown = Arc::new(Notify::new());
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let mode_state = ModeState::new(InputMode::Latin);
     let (mode_tx, mut mode_rx) = watch::channel(InputMode::Latin);
 
@@ -92,7 +89,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let dbus_menu = DBusMenu::new(Arc::clone(&shutdown));
+    let dbus_menu = DBusMenu::new(shutdown_tx.clone(), socket_dir.clone());
     if let Err(err) = conn.object_server().at(MENU_OBJECT_PATH, dbus_menu).await {
         eprintln!("xuche-tray: failed to register {MENU_OBJECT_PATH}: {err}");
         return ExitCode::FAILURE;
@@ -104,15 +101,10 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    register_with_watcher(&conn, &bus_name).await;
+    let watcher_task =
+        spawn_watcher_registration(conn.clone(), bus_name, shutdown_tx.subscribe()).await;
 
-    let watcher_task = tokio::spawn(watch_watcher_owner(
-        conn.clone(),
-        bus_name.clone(),
-        Arc::clone(&shutdown),
-    ));
-
-    let daemon_sub = DaemonSubscriber::spawn(socket_dir, mode_tx);
+    let daemon_sub = spawn_daemon_subscriber(socket_dir, mode_tx, shutdown_tx.subscribe());
 
     let iface_ref = match conn
         .object_server()
@@ -122,8 +114,8 @@ async fn main() -> ExitCode {
         Ok(r) => r,
         Err(err) => {
             eprintln!("xuche-tray: failed to resolve SNI interface handle: {err}");
-            shutdown.notify_waiters();
-            daemon_sub.stop_and_join();
+            let _ = shutdown_tx.send(true);
+            let _ = daemon_sub.await;
             let _ = watcher_task.await;
             return ExitCode::FAILURE;
         }
@@ -131,7 +123,7 @@ async fn main() -> ExitCode {
 
     let mut sigterm = signal(SignalKind::terminate()).ok();
 
-    loop {
+    while !*shutdown_rx.borrow() {
         let should_exit = match sigterm.as_mut() {
             Some(term) => tokio::select! {
                 changed = mode_rx.changed() => {
@@ -146,7 +138,7 @@ async fn main() -> ExitCode {
                         false
                     }
                 }
-                _ = shutdown.notified() => true,
+                changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
                 _ = tokio::signal::ctrl_c() => true,
                 _ = term.recv() => true,
             },
@@ -163,7 +155,7 @@ async fn main() -> ExitCode {
                         false
                     }
                 }
-                _ = shutdown.notified() => true,
+                changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
                 _ = tokio::signal::ctrl_c() => true,
             },
         };
@@ -173,8 +165,8 @@ async fn main() -> ExitCode {
         }
     }
 
-    shutdown.notify_waiters();
-    daemon_sub.stop_and_join();
+    let _ = shutdown_tx.send(true);
+    let _ = daemon_sub.await;
     let _ = watcher_task.await;
     ExitCode::SUCCESS
 }
@@ -203,5 +195,178 @@ mod tests {
         );
         assert!(parse_args(["xuche-tray", "--socket-dir"]).is_err());
         assert!(parse_args(["xuche-tray", "--bogus"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn dbus_p2p_wire_roundtrip_for_sni_and_dbusmenu() {
+        use std::collections::HashMap;
+        use std::future::poll_fn;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use tokio::net::UnixStream;
+        use zbus::connection::Builder;
+        use zbus::export::futures_core::Stream;
+        use zbus::zvariant::OwnedValue;
+        use zbus::{Guid, MessageStream};
+
+        use crate::menu::{MenuLayout, MENU_EXIT_ID, MENU_ROOT_ID, MENU_SETTINGS_ID};
+
+        let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+        let mode_state = ModeState::new(InputMode::Latin);
+        let sni = StatusNotifierItem::new(mode_state.clone()).expect("sni");
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let settings_clicks = Arc::new(AtomicUsize::new(0));
+        let clicks_clone = Arc::clone(&settings_clicks);
+        let menu = DBusMenu::with_settings_launcher(
+            shutdown_tx,
+            Arc::new(move || {
+                clicks_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let guid = Guid::from_static_str("abcdef0123456789abcdef0123456789").expect("static guid");
+        let server_fut = Builder::unix_stream(server_stream)
+            .server(guid)
+            .expect("server guid")
+            .p2p()
+            .serve_at(SNI_OBJECT_PATH, sni)
+            .expect("serve sni")
+            .serve_at(MENU_OBJECT_PATH, menu)
+            .expect("serve menu")
+            .build();
+        let client_fut = Builder::unix_stream(client_stream).p2p().build();
+
+        let (server_conn, client_conn) =
+            tokio::try_join!(server_fut, client_fut).expect("p2p handshake");
+
+        // 1. Fetch all SNI properties over live D-Bus wire (`Properties.GetAll`).
+        let reply = client_conn
+            .call_method(
+                None::<&str>,
+                SNI_OBJECT_PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "GetAll",
+                &("org.kde.StatusNotifierItem",),
+            )
+            .await
+            .expect("GetAll SNI properties");
+        let props: HashMap<String, OwnedValue> = reply.body().deserialize().expect("decode GetAll");
+        for expected in [
+            "Category",
+            "Id",
+            "Title",
+            "Status",
+            "WindowId",
+            "IconName",
+            "IconThemePath",
+            "IconPixmap",
+            "OverlayIconName",
+            "OverlayIconPixmap",
+            "AttentionIconName",
+            "AttentionIconPixmap",
+            "AttentionMovieName",
+            "ToolTip",
+            "ItemIsMenu",
+            "Menu",
+        ] {
+            assert!(
+                props.contains_key(expected),
+                "missing SNI property '{expected}' in wire GetAll"
+            );
+        }
+
+        // 2. Call `com.canonical.dbusmenu.GetLayout` over live D-Bus wire and verify `(u(ia{sv}av))`.
+        let layout_reply = client_conn
+            .call_method(
+                None::<&str>,
+                MENU_OBJECT_PATH,
+                Some("com.canonical.dbusmenu"),
+                "GetLayout",
+                &(MENU_ROOT_ID, -1i32, Vec::<String>::new()),
+            )
+            .await
+            .expect("GetLayout wire call");
+        let (rev, (root_id, _, children)): (u32, MenuLayout) = layout_reply
+            .body()
+            .deserialize()
+            .expect("decode (u(ia{sv}av))");
+        assert_eq!(rev, 1);
+        assert_eq!(root_id, MENU_ROOT_ID);
+        assert_eq!(children.len(), 2);
+
+        // 3. Emit `NewIcon` + `NewToolTip` on mode change and verify client receives signals + updated ToolTip.
+        let mut msg_stream = MessageStream::from(&client_conn);
+        let iface_ref = server_conn
+            .object_server()
+            .interface::<_, StatusNotifierItem>(SNI_OBJECT_PATH)
+            .await
+            .expect("sni iface ref");
+        mode_state.set(InputMode::Hangul);
+        StatusNotifierItem::new_icon(iface_ref.signal_emitter())
+            .await
+            .expect("emit NewIcon");
+        StatusNotifierItem::new_tool_tip(iface_ref.signal_emitter())
+            .await
+            .expect("emit NewToolTip");
+
+        let mut seen_signals = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while seen_signals.len() < 2 {
+                let msg = poll_fn(|cx| std::pin::Pin::new(&mut msg_stream).poll_next(cx))
+                    .await
+                    .expect("stream open")
+                    .expect("valid dbus msg");
+                if let Some(member) = msg.header().member() {
+                    seen_signals.push(member.as_str().to_string());
+                }
+            }
+        })
+        .await
+        .expect("receive SNI signals");
+        assert_eq!(seen_signals, vec!["NewIcon", "NewToolTip"]);
+
+        let tooltip_reply = client_conn
+            .call_method(
+                None::<&str>,
+                SNI_OBJECT_PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.kde.StatusNotifierItem", "ToolTip"),
+            )
+            .await
+            .expect("Get ToolTip");
+        let tooltip_val: OwnedValue = tooltip_reply.body().deserialize().expect("decode ToolTip");
+        let (_, _, title, desc): crate::sni::ToolTip =
+            tooltip_val.try_into().expect("decode ToolTip tuple");
+        assert_eq!(title, "xuche");
+        assert_eq!(desc, "한글 (Hangul)");
+
+        // 4. Invoke Settings and Exit menu clicks over live D-Bus wire.
+        client_conn
+            .call_method(
+                None::<&str>,
+                MENU_OBJECT_PATH,
+                Some("com.canonical.dbusmenu"),
+                "Event",
+                &(MENU_SETTINGS_ID, "clicked", OwnedValue::from(0i32), 0u32),
+            )
+            .await
+            .expect("Event Settings");
+        assert_eq!(settings_clicks.load(Ordering::SeqCst), 1);
+
+        client_conn
+            .call_method(
+                None::<&str>,
+                MENU_OBJECT_PATH,
+                Some("com.canonical.dbusmenu"),
+                "Event",
+                &(MENU_EXIT_ID, "clicked", OwnedValue::from(0i32), 0u32),
+            )
+            .await
+            .expect("Event Exit");
+        assert!(*shutdown_rx.borrow_and_update());
     }
 }

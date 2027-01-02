@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use protocol::InputMode;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use zbus::export::futures_core::Stream;
 use zbus::fdo::DBusProxy;
 use zbus::interface;
@@ -200,44 +200,60 @@ pub async fn register_with_watcher(conn: &Connection, bus_name: &str) {
 }
 
 /// Subscribes to `org.freedesktop.DBus.NameOwnerChanged` for
-/// `org.kde.StatusNotifierWatcher` so restarting Waybar, Plasma, or GNOME Shell
-/// automatically re-registers the tray item.
-pub async fn watch_watcher_owner(conn: Connection, bus_name: String, shutdown: Arc<Notify>) {
-    let proxy = match DBusProxy::new(&conn).await {
-        Ok(p) => p,
+/// `org.kde.StatusNotifierWatcher` *before* performing initial registration so
+/// a watcher starting concurrently cannot be missed, then re-registers whenever
+/// Waybar, Plasma, or GNOME Shell restarts.
+pub async fn spawn_watcher_registration(
+    conn: Connection,
+    bus_name: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let stream = match DBusProxy::new(&conn).await {
+        Ok(proxy) => match proxy
+            .receive_name_owner_changed_with_args(&[(0, WATCHER_BUS_NAME)])
+            .await
+        {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("xuche-tray: failed to subscribe to NameOwnerChanged: {err}");
+                None
+            }
+        },
         Err(err) => {
             eprintln!("xuche-tray: failed to create DBusProxy for watcher tracking: {err}");
-            return;
+            None
         }
     };
 
-    let mut stream = match proxy
-        .receive_name_owner_changed_with_args(&[(0, WATCHER_BUS_NAME)])
-        .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("xuche-tray: failed to subscribe to NameOwnerChanged: {err}");
+    register_with_watcher(&conn, &bus_name).await;
+
+    tokio::spawn(async move {
+        let Some(mut stream) = stream else {
             return;
-        }
-    };
-
-    loop {
-        let next = tokio::select! {
-            _ = shutdown.notified() => break,
-            item = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)) => item,
         };
 
-        let Some(signal) = next else {
-            break;
-        };
+        while !*shutdown_rx.borrow() {
+            let next = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                item = poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)) => item,
+            };
 
-        if let Ok(args) = signal.args() {
-            if args.new_owner().is_some() {
-                register_with_watcher(&conn, &bus_name).await;
+            let Some(signal) = next else {
+                break;
+            };
+
+            if let Ok(args) = signal.args() {
+                if args.new_owner().is_some() {
+                    register_with_watcher(&conn, &bus_name).await;
+                }
             }
         }
-    }
+    })
 }
 
 #[cfg(test)]

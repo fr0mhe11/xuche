@@ -30,6 +30,9 @@ pub struct ContextManager {
     config: Config,
     next_id: ContextId,
     global_mode: InputMode,
+    /// Most recent mode broadcast to output subscribers (keeps `status()` and
+    /// `key_event()` reconciliation aligned in `PerContext` mode).
+    last_broadcast_mode: InputMode,
     focused_id: Option<ContextId>,
     contexts: HashMap<ContextId, HangulEngine>,
 }
@@ -41,6 +44,7 @@ impl ContextManager {
             config,
             next_id: 1,
             global_mode: initial_mode,
+            last_broadcast_mode: initial_mode,
             focused_id: None,
             contexts: HashMap::new(),
         }
@@ -48,6 +52,20 @@ impl ContextManager {
 
     pub fn global_mode(&self) -> InputMode {
         self.global_mode
+    }
+
+    /// Returns the mode currently in effect for output receivers (`xuche-tray`,
+    /// `xuche status`): `global_mode` in `Global` scope, or the focused context's
+    /// mode (falling back to `last_broadcast_mode`) in `PerContext` scope.
+    pub fn active_mode(&self) -> InputMode {
+        match self.config.mode_scope {
+            ModeScope::Global => self.global_mode,
+            ModeScope::PerContext => self
+                .focused_id
+                .and_then(|id| self.contexts.get(&id))
+                .map(HangulEngine::mode)
+                .unwrap_or(self.last_broadcast_mode),
+        }
     }
 
     pub fn context_count(&self) -> usize {
@@ -59,7 +77,7 @@ impl ContextManager {
         DaemonStatus {
             pid,
             layout: self.config.layout.as_str().to_string(),
-            mode: self.global_mode,
+            mode: self.active_mode(),
             mode_scope: self.config.mode_scope.as_str().to_string(),
             flexible_compose_order: self.config.flexible_compose_order,
             compose_choseong_ssang: self.config.compose_choseong_ssang,
@@ -71,7 +89,11 @@ impl ContextManager {
     /// Hot-reloads configuration across `ContextManager` and all active engines
     /// without restarting clients or dropping input mode.
     pub fn reload_config(&mut self, new_config: Config) -> Vec<OutputEvent> {
+        let prev_active = self.active_mode();
         self.config = new_config.clone();
+        if self.config.mode_scope == ModeScope::Global {
+            self.global_mode = prev_active;
+        }
         let mut events = Vec::new();
         for (&id, eng) in self.contexts.iter_mut() {
             let flush = eng.update_config(new_config.clone());
@@ -80,6 +102,11 @@ impl ContextManager {
                     text: String::new(),
                 });
             }
+        }
+        let next_active = self.active_mode();
+        if next_active != self.last_broadcast_mode {
+            self.last_broadcast_mode = next_active;
+            events.push(OutputEvent::ModeChanged { mode: next_active });
         }
         events
     }
@@ -166,8 +193,10 @@ impl ContextManager {
         }
 
         self.focused_id = Some(id);
+        let mode = eng.mode();
+        self.last_broadcast_mode = mode;
         events.push(OutputEvent::FocusChanged { active: true });
-        events.push(OutputEvent::ModeChanged { mode: eng.mode() });
+        events.push(OutputEvent::ModeChanged { mode });
         HandleResult {
             response: InputResponse::Ok,
             events,
@@ -263,10 +292,29 @@ impl ContextManager {
             key_resp = merge_sync_flush(flush, key_resp);
         }
 
-        if new_mode != prev_mode {
+        let mode_changed = if new_mode != prev_mode {
             if self.config.mode_scope == ModeScope::Global {
                 self.global_mode = new_mode;
             }
+            true
+        } else {
+            false
+        };
+
+        // On active key presses (`pressed == true`), treat the receiving context
+        // as focused and reconcile `ModeChanged` if its mode diverges from what
+        // output subscribers (e.g. `xuche-tray`) were last shown — covers missed
+        // or out-of-order `FocusIn` transitions between multi-window apps.
+        // Ignore stray `KeyRelease` from an unfocused window (e.g. Alt+Tab).
+        let focus_reconciled_mode = if pressed {
+            self.focused_id = Some(id);
+            new_mode != self.last_broadcast_mode
+        } else {
+            false
+        };
+
+        if mode_changed || focus_reconciled_mode {
+            self.last_broadcast_mode = new_mode;
             events.push(OutputEvent::ModeChanged { mode: new_mode });
         }
         if let Some(ref preedit) = key_resp.preedit {
@@ -436,5 +484,107 @@ mod tests {
                 preedit: Some(String::new()),
             }
         );
+    }
+
+    #[test]
+    fn per_context_status_and_key_press_reconcile_tray_mode_across_windows() {
+        let mut mgr = ContextManager::new(Config {
+            mode_scope: ModeScope::PerContext,
+            initial_mode: InputMode::Latin,
+            ..Config::default()
+        });
+        let win1 = create_ctx(&mut mgr);
+        let win2 = create_ctx(&mut mgr);
+
+        // Window 1 focuses and switches to Hangul.
+        let _ = mgr.handle(InputRequest::FocusIn { id: win1 });
+        let toggle = key(&mut mgr, win1, keysym::HANGUL);
+        assert!(toggle.events.contains(&OutputEvent::ModeChanged {
+            mode: InputMode::Hangul
+        }));
+        // `status()` must report the focused context's mode, not stale `global_mode`.
+        assert_eq!(mgr.status(1, None).mode, InputMode::Hangul);
+
+        // Even if Window 2 receives a key press without a winning `FocusIn`
+        // (e.g. Chromium focus race), daemon must reconcile focus & broadcast Latin.
+        let press_win2 = key(&mut mgr, win2, b'a' as u32);
+        assert!(press_win2.events.contains(&OutputEvent::ModeChanged {
+            mode: InputMode::Latin
+        }));
+        assert_eq!(mgr.status(1, None).mode, InputMode::Latin);
+
+        // A stray KeyRelease on unfocused Window 1 (Hangul) must NOT steal focus
+        // or flip the tray back to Hangul.
+        let stray_release = mgr.handle(InputRequest::KeyEvent {
+            id: win1,
+            keycode: 0,
+            keysym: keysym::ALT_L,
+            modifiers: Modifiers::empty(),
+            pressed: false,
+        });
+        assert!(!stray_release
+            .events
+            .iter()
+            .any(|e| matches!(e, OutputEvent::ModeChanged { .. })));
+        assert_eq!(mgr.status(1, None).mode, InputMode::Latin);
+
+        // Pressing a key back in Window 1 reconciles focus & broadcasts Hangul.
+        let press_win1 = key(&mut mgr, win1, b'r' as u32);
+        assert!(press_win1.events.contains(&OutputEvent::ModeChanged {
+            mode: InputMode::Hangul
+        }));
+        assert_eq!(mgr.status(1, None).mode, InputMode::Hangul);
+
+        // Switching PerContext -> Global preserves the active window's mode.
+        let _ = mgr.reload_config(Config {
+            mode_scope: ModeScope::Global,
+            initial_mode: InputMode::Latin,
+            ..Config::default()
+        });
+        assert_eq!(mgr.global_mode(), InputMode::Hangul);
+        assert_eq!(mgr.status(1, None).mode, InputMode::Hangul);
+    }
+
+    #[test]
+    fn per_context_destroy_and_release_toggle_keep_mode_consistent() {
+        let mut mgr = ContextManager::new(Config {
+            mode_scope: ModeScope::PerContext,
+            initial_mode: InputMode::Latin,
+            toggle_modifier_on_release: true,
+            ..Config::default()
+        });
+        let win1 = create_ctx(&mut mgr);
+        let win2 = create_ctx(&mut mgr);
+
+        // Solo modifier release toggle (`Alt_R` press then release) in win1 must broadcast Hangul.
+        let _ = mgr.handle(InputRequest::FocusIn { id: win1 });
+        let _ = mgr.handle(InputRequest::KeyEvent {
+            id: win1,
+            keycode: 0,
+            keysym: keysym::ALT_R,
+            modifiers: Modifiers::ALT,
+            pressed: true,
+        });
+        let release_toggle = mgr.handle(InputRequest::KeyEvent {
+            id: win1,
+            keycode: 0,
+            keysym: keysym::ALT_R,
+            modifiers: Modifiers::empty(),
+            pressed: false,
+        });
+        assert!(release_toggle.events.contains(&OutputEvent::ModeChanged {
+            mode: InputMode::Hangul
+        }));
+        assert_eq!(mgr.status(1, None).mode, InputMode::Hangul);
+
+        // Closing focused win1 clears focus while status keeps last_broadcast_mode,
+        // and focusing/typing in win2 immediately switches to win2's Latin mode.
+        let _ = mgr.handle(InputRequest::DestroyContext { id: win1 });
+        assert_eq!(mgr.status(1, None).mode, InputMode::Hangul);
+        let press_win2 = key(&mut mgr, win2, b'x' as u32);
+        assert!(press_win2.events.contains(&OutputEvent::ModeChanged {
+            mode: InputMode::Latin
+        }));
+        assert_eq!(mgr.status(1, None).mode, InputMode::Latin);
     }
 }

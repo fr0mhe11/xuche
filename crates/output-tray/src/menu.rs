@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
@@ -31,22 +31,25 @@ pub type GroupProperties = (i32, HashMap<String, OwnedValue>);
 type SettingsLauncher = Arc<dyn Fn() + Send + Sync>;
 
 pub struct DBusMenu {
-    shutdown: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     on_settings: SettingsLauncher,
 }
 
 impl DBusMenu {
-    pub fn new(shutdown: Arc<Notify>) -> Self {
+    pub fn new(shutdown_tx: watch::Sender<bool>, socket_dir: PathBuf) -> Self {
         Self {
-            shutdown,
-            on_settings: Arc::new(launch_settings),
+            shutdown_tx,
+            on_settings: Arc::new(move || launch_settings(&socket_dir)),
         }
     }
 
     #[cfg(test)]
-    fn with_settings_launcher(shutdown: Arc<Notify>, on_settings: SettingsLauncher) -> Self {
+    pub(crate) fn with_settings_launcher(
+        shutdown_tx: watch::Sender<bool>,
+        on_settings: SettingsLauncher,
+    ) -> Self {
         Self {
-            shutdown,
+            shutdown_tx,
             on_settings,
         }
     }
@@ -134,7 +137,9 @@ impl DBusMenu {
         if event_id == "clicked" {
             match id {
                 MENU_SETTINGS_ID => (self.on_settings)(),
-                MENU_EXIT_ID => self.shutdown.notify_waiters(),
+                MENU_EXIT_ID => {
+                    let _ = self.shutdown_tx.send(true);
+                }
                 _ => {}
             }
         }
@@ -175,15 +180,27 @@ fn find_settings_binary() -> PathBuf {
     PathBuf::from(NAME)
 }
 
-fn launch_settings() {
+fn launch_settings(socket_dir: &std::path::Path) {
     let binary = find_settings_binary();
-    if let Err(err) = Command::new(&binary)
+    match Command::new(&binary)
+        .arg("--socket-dir")
+        .arg(socket_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     {
-        eprintln!("xuche-tray: failed to launch {}: {err}", binary.display());
+        Ok(mut child) => {
+            // Reap the GUI process once it exits so `xuche-tray` never leaks zombies.
+            let _ = std::thread::Builder::new()
+                .name("xuche-settings-reap".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(err) => {
+            eprintln!("xuche-tray: failed to launch {}: {err}", binary.display());
+        }
     }
 }
 
@@ -316,7 +333,8 @@ mod tests {
 
     #[test]
     fn dbusmenu_introspection_matches_canonical_spec_and_get_layout_signature() {
-        let menu = DBusMenu::new(Arc::new(Notify::new()));
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let menu = DBusMenu::new(shutdown_tx, PathBuf::from("/tmp"));
         let mut xml = String::new();
         menu.introspect_to_writer(&mut xml, 0);
 
@@ -338,7 +356,8 @@ mod tests {
 
     #[test]
     fn get_layout_returns_root_with_settings_and_exit_children() {
-        let menu = DBusMenu::new(Arc::new(Notify::new()));
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let menu = DBusMenu::new(shutdown_tx, PathBuf::from("/tmp"));
         let (revision, (root_id, root_props, children)) = menu
             .get_layout(MENU_ROOT_ID, -1, Vec::new())
             .expect("GetLayout");
@@ -441,11 +460,11 @@ mod tests {
 
     #[tokio::test]
     async fn click_events_trigger_settings_and_graceful_shutdown() {
-        let shutdown = Arc::new(Notify::new());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let settings_calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = Arc::clone(&settings_calls);
         let menu = DBusMenu::with_settings_launcher(
-            Arc::clone(&shutdown),
+            shutdown_tx,
             Arc::new(move || {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
             }),
@@ -471,8 +490,7 @@ mod tests {
         .expect("hover");
         assert_eq!(settings_calls.load(Ordering::SeqCst), 1);
 
-        // Exit click notifies the shutdown watcher.
-        let notified = shutdown.notified();
+        // Exit click sets sticky shutdown flag (never lost even if awaited later).
         menu.event(
             MENU_EXIT_ID,
             "clicked".to_string(),
@@ -480,7 +498,7 @@ mod tests {
             0,
         )
         .expect("exit click");
-        notified.await;
+        assert!(*shutdown_rx.borrow_and_update());
 
         // Unknown item IDs are rejected by Event and reported by EventGroup.
         assert!(menu

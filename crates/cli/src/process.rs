@@ -427,3 +427,32 @@ pub fn activate_ibus_engine() -> Result<String, String> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn stale_tray_pid_is_not_reported_and_is_cleaned_up_on_stop() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "xuche-cli-stale-pid-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pid_path = tray_pid_file_path(&dir);
+        // PID 999_999_999 cannot exist on Linux.
+        fs::write(&pid_path, "999999999\n").expect("write stale pid");
+
+        assert_eq!(running_tray(&dir), None);
+        assert_eq!(stop_tray(&dir), None);
+        assert!(!pid_path.exists(), "stop_tray must remove stale pid file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
