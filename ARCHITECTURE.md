@@ -25,30 +25,34 @@
 No circular dependencies allowed:
 - **Rust Cargo Workspace (`crates/`):**
   - `crates/protocol`: IPC message schemas, XKB keysym/evdev keycode types, `Modifiers` bitflags, socket path helpers.
-  - `crates/config`: TOML config schema & loader (toggle keys, layout, `Global` vs `PerContext` mode).
-  - `crates/engine`: Pure, deterministic Hangul automaton (zero OS/socket deps).
+  - `crates/config`: TOML config schema & loader (toggle keys, Hangul/Latin layouts, `Global` vs `PerContext` mode).
+  - `crates/engine`: Pure, deterministic Hangul automaton (zero OS/socket deps; Dubeolsik + additional layouts).
   - `crates/daemon`: Central async server (`tokio` `current_thread`) owning `ContextManager`, `input.sock`, and `events.sock`.
   - `crates/client-sdk`: Pure `std` synchronous client library (zero async runtime; 50ms Fail-Open timeout, lazy auto-reconnect, output subscriber).
   - `crates/client-sdk-ffi`: Pure `std` C-ABI shared library (`libmy_ime_client.so` + `include/my_ime_client.h`, `catch_unwind`-safe).
+  - `crates/cli`: Unified management CLI (`my-ime`) for daemon lifecycle, config hot-reload, diagnostics, and watching.
   - `crates/output-cli`: Pure `std` terminal event monitor.
   - `crates/frontend-wayland`: Wayland thin client (`zwp_input_method_v1` KDE KWin + `zwp_input_method_v2` + `zwp_virtual_keyboard_v1` wlroots).
-  - `crates/frontend-ibus`: Standalone IBus D-Bus server (`org.freedesktop.portal.IBus` + `org.freedesktop.IBus`) for KDE/wlroots/Flatpak environments without `ibus-daemon`.
-  - `crates/frontend-xim`: Pure sync X11/XWayland XIM server (`xim` + `x11rb`).
-  - `crates/frontend-ibus-engine` *(M4.4)*: Official IBus Engine plugin (`org.freedesktop.IBus.Factory` + `Engine`) running cleanly under GNOME's native `ibus-daemon` (avoids GNOME split-brain).
+  - `crates/frontend-ibus`: Standalone IBus D-Bus server (`org.freedesktop.portal.IBus` + `org.freedesktop.IBus`) for X11 DEs, KDE/wlroots, XWayland, and Flatpak environments without `ibus-daemon`.
+  - `crates/frontend-xim`: Pure sync X11/XWayland XIM 1.0 server (`xim` + `x11rb`) with per-IC `XIM_SYNC_REPLY` flow control.
+  - `crates/frontend-ibus-engine`: Official IBus Engine adapter (`org.freedesktop.IBus.Factory` + `Engine`) running under GNOME's native `ibus-daemon` (avoids GNOME split-brain).
 - **Decoupled Toolkit Plugins (`frontends/` — outside Cargo workspace to avoid GTK/Qt header & ABI coupling):**
-  - `frontends/gtk` *(M4.3a)*: Thin C GTK3 (`im-my-ime.so`) & GTK4 (`libim-my-ime.so`) IM modules linking `libmy_ime_client.so`.
-  - `frontends/qt` *(M4.3b)*: Thin C++ Qt6 (optional Qt5) `QPlatformInputContext` plugin linking `libmy_ime_client.so`.
+  - `frontends/gtk`: Thin C GTK3 (`im-my-ime.so`) & GTK4 (`libim-my-ime.so`) IM modules linking `libmy_ime_client.so` (`GTK_IM_MODULE=my-ime`; see `frontends/gtk/test-local.sh`).
+  - `frontends/qt`: Thin C++ Qt6 `QPlatformInputContext` plugin linking `libmy_ime_client.so` (`QT_IM_MODULE=my-ime`, `QT_IM_MODULES=my-ime`; see `frontends/qt/test-local.sh`).
+- **Companion Apps & Engineering Docs (`apps/`, `docs/`):**
+  - `apps/settings`: GTK4/Libadwaita GUI settings app (`my-ime-settings`) with live config hot-reload (standalone Python/PyGObject app outside Cargo workspace to avoid GTK4/Libadwaita Rust build coupling).
+  - `docs/`: `PARITY_AUDIT.md` (6×6 frontend parity matrix), `INTERACTION_AUDIT.md`, `GNOME_WAYLAND_FINDINGS.md`, `WAYLAND_V2_FINDINGS.md`, `CHROMIUM_X11_FINDINGS.md`, `XIM_FINDINGS.md`.
 
 ## 3. IPC & Protocol Contract (`crates/protocol`)
-- **Two Separate Unix Domain Sockets** (under `$XDG_RUNTIME_DIR/my-ime/`):
+- **Two Separate Unix Domain Sockets** (under `$XDG_RUNTIME_DIR/my-ime/`, mode `0700`, owner-only to prevent keystroke eavesdropping):
   1. `input.sock`: Synchronous Request-Response for protocol frontends (target `< 0.5ms`, strict ordering).
   2. `events.sock`: Non-blocking Fire-and-Forget Pub/Sub broadcast for Output Receivers. Slow/dead subscribers MUST NEVER block typing.
 - **Framing:** NDJSON wrapped behind `protocol::codec` helpers.
 - **Core Types:**
-  - `ProtocolKind`: `Wayland | Gtk | Qt | Xim | Ibus | Test`
+  - `ProtocolKind`: `Wayland | Gtk | Qt | Xim | Ibus` (shared by `frontend-ibus` & `frontend-ibus-engine`) `| Test`
   - `InputMode`: `Latin | Hangul`
-  - `Modifiers` (bitflags): `SHIFT | CTRL | ALT | SUPER | CAPS_LOCK`
-  - `InputRequest`: `CreateContext`, `DestroyContext`, `FocusIn`, `FocusOut`, `Reset`, `KeyEvent`, `SetCursorRect`
+  - `Modifiers` (bitflags): `SHIFT | CTRL | ALT | SUPER | CAPS_LOCK | ALT_GR | LEVEL5`
+  - `InputRequest`: `CreateContext`, `DestroyContext`, `FocusIn`, `FocusOut`, `Reset`, `KeyEvent`, `SetCursorRect`, plus control-plane `Status`, `ReloadConfig`, `Shutdown`
   - `KeyResponse` (atomic): `{ handled: bool, commit: Option<String>, preedit: Option<String> }`
   - `OutputEvent`: `ModeChanged`, `PreeditChanged`, `CandidatesChanged`, `CursorRectChanged`, `FocusChanged`
 
@@ -61,16 +65,31 @@ No circular dependencies allowed:
   - Non-composable keys while composing (`Return`, `Space`, `Tab`, `Escape`, arrows, punctuation): flush `commit` + `preedit("")`, return `handled: false`.
   - `BackSpace` in Hangul mode: jamo-by-jamo decomposition (`handled: true`); empty preedit -> `handled: false`.
 - **Multi-Context Isolation:** Preedit is strictly per-`ContextId`. `InputMode` supports `Global` or `PerContext`.
+- **FocusOut / Reset & Sensitive Fields:** `Reset` clears active preedit; `FocusOut` flushes/clears per-context composition without leaking into the next window. Password/PIN fields are bypassed directly in the frontend (with `Reset` if previously composing) without forwarding keystrokes to `daemon`.
 
-## 5. Milestones
+## 5. Frontend Routing & Session Environment Variables
+Frontends are split by wire protocol/broker lifecycle, **not** X11 vs XWayland (both share `frontend-xim` and `frontend-ibus`):
+- **Native Direct (`fcitx5`-style, zero IBus hop on X11 / Wayland host apps):**
+  - `XMODIFIERS=@im=my-ime`, `GTK_IM_MODULE=my-ime`, `QT_IM_MODULE=my-ime`, `QT_IM_MODULES=my-ime`
+  - Uses `frontends/gtk` + `frontends/qt` (`libmy_ime_client.so` → `input.sock`) and `frontend-xim` for legacy XIM-only apps (e.g. Steam/xterm). For uninstalled local builds, also set `GTK_IM_MODULE_FILE` (GTK3), `GTK_PATH` (GTK4), and `QT_PLUGIN_PATH` (Qt6) as shown in `frontends/{gtk,qt}/test-local.sh`.
+- **IBus / Flatpak Portal (`frontend-ibus` — X11 DEs, KDE/wlroots, XWayland, Flatpak):**
+  - `XMODIFIERS=@im=my-ime`, `GTK_IM_MODULE=ibus`, `QT_IM_MODULE=ibus`, `QT_IM_MODULES=ibus`, `IBUS_USE_PORTAL=1`
+  - Also run `frontend-ibus` alongside native GTK/Qt plugins so sandboxed Flatpak apps (which lack host `.so` IM modules) connect via `org.freedesktop.portal.IBus`.
+- **GNOME Wayland (`frontend-ibus-engine`):**
+  - Runs under GNOME's native `ibus-daemon` (`ibus engine my-ime`); do not override `GTK_IM_MODULE`/`QT_IM_MODULE` globally.
+- **Wayland Compositors (`frontend-wayland`):**
+  - KWin (`zwp_input_method_v1` via `scripts/my-ime-kde.desktop`) and wlroots (`zwp_input_method_v2`).
+
+## 6. Milestones
 - **M0 (Brain) ✅:** `protocol` + `config` + `engine`
 - **M1 (Heart & Nerves) ✅:** `daemon` + `client-sdk` + `output-cli`
 - **M2 (Wayland) ✅:** `frontend-wayland` (KWin v1 + wlroots v2)
 - **M3 (IBus Server) ✅:** `frontend-ibus` (0 lines changed in `daemon`/`engine`)
-- **M4 (Full Protocol Skeleton):**
-  - **M4.1 ✅:** `frontend-xim` (X11/XWayland)
+- **M4 (Full Protocol Coverage & Parity) ✅:**
+  - **M4.1 ✅:** `frontend-xim` (X11/XWayland XIM 1.0 + `XIM_SYNC_REPLY` flow control)
   - **M4.2 ✅:** `client-sdk-ffi` (C-ABI `libmy_ime_client.so` + `my_ime_client.h`)
-  - **M4.3a (Next):** `frontends/gtk` (GTK3 + GTK4 C thin modules)
-  - **M4.3b:** `frontends/qt` (Qt6 C++ thin module)
-  - **M4.4:** `frontend-ibus-engine` (GNOME official IBus Engine adapter)
-- **M5 (QoL & Output Receivers):** Wayland `input_popup_surface` HUD & candidate window, GNOME popup/kimpanel, X11 popup, tray icon, optional lightweight launcher/D-Bus activation.
+  - **M4.3a ✅:** `frontends/gtk` (GTK3 + GTK4 C thin modules, `GTK_IM_MODULE=my-ime`)
+  - **M4.3b ✅:** `frontends/qt` (Qt6 C++ thin module, `QT_IM_MODULE=my-ime` / `QT_IM_MODULES=my-ime`)
+  - **M4.4 ✅:** `frontend-ibus-engine` (GNOME official `ibus-daemon` Engine adapter)
+  - **M4.5 ✅:** 6×6 Protocol Parity Audit (`docs/PARITY_AUDIT.md`), `crates/cli` (`my-ime`), `apps/settings` (`my-ime-settings`)
+- **M5 (Next — QoL & Output Receivers):** Wayland `input_popup_surface` HUD & candidate window, GNOME popup/kimpanel, X11 popup, tray icon, packaging/install targets for native GTK/Qt plugins, optional lightweight launcher/D-Bus activation.
