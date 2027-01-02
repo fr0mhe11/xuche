@@ -39,6 +39,12 @@ use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::{
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
+use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window::{
+    self, OrgKdePlasmaWindow,
+};
+use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window_management::{
+    self, OrgKdePlasmaWindowManagement,
+};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
     self, ZwlrForeignToplevelHandleV1,
 };
@@ -48,7 +54,9 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_m
 
 use crate::log::{log_debug, log_error, log_info, log_warn};
 use crate::repeat::{plan_key_repeat, RepeatAction, RepeatController, RepeatTick};
-use crate::toplevel::{parse_activated_state, ContextRouter, ToplevelId};
+use crate::toplevel::{
+    parse_activated_state, parse_plasma_active_state, ContextRouter, ToplevelId,
+};
 use crate::v1::V1State;
 use crate::v2::V2State;
 use crate::xkb::XkbHandler;
@@ -91,6 +99,7 @@ struct DiscoveredGlobals {
     im_manager_v2: Option<ZwpInputMethodManagerV2>,
     vk_manager_v1: Option<ZwpVirtualKeyboardManagerV1>,
     foreign_toplevel_global: Option<(u32, u32)>,
+    plasma_window_mgmt_global: Option<(u32, u32)>,
 }
 
 enum ActiveBackend {
@@ -104,6 +113,8 @@ pub(crate) struct AppState {
     backend: ActiveBackend,
     foreign_toplevel_mgr: Option<ZwlrForeignToplevelManagerV1>,
     toplevel_handles: HashMap<ObjectId, (ToplevelId, ZwlrForeignToplevelHandleV1)>,
+    plasma_window_mgmt: Option<OrgKdePlasmaWindowManagement>,
+    plasma_windows: HashMap<ObjectId, (ToplevelId, OrgKdePlasmaWindow)>,
     xkb: XkbHandler,
     repeat: RepeatController,
     router: ContextRouter<MultiContextClient>,
@@ -117,11 +128,31 @@ impl AppState {
             backend: ActiveBackend::None,
             foreign_toplevel_mgr: None,
             toplevel_handles: HashMap::new(),
+            plasma_window_mgmt: None,
+            plasma_windows: HashMap::new(),
             xkb: XkbHandler::new(),
             repeat: RepeatController::new(),
             router: ContextRouter::new(MultiContextClient::new(ProtocolKind::Wayland)),
             should_exit: false,
         }
+    }
+
+    fn bind_plasma_window_mgmt(
+        &mut self,
+        backend_tag: &str,
+        registry: &WlRegistry,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        let Some((name, version)) = self.globals.plasma_window_mgmt_global else {
+            return false;
+        };
+        let bound_version = version.min(OrgKdePlasmaWindowManagement::interface().version);
+        let mgr = registry.bind::<OrgKdePlasmaWindowManagement, _, _>(name, bound_version, qh, ());
+        self.plasma_window_mgmt = Some(mgr);
+        log_info!(
+            "{backend_tag}: bound org_kde_plasma_window_management (v{bound_version}) for per-window contexts"
+        );
+        true
     }
 
     fn init_backend(
@@ -189,7 +220,7 @@ impl AppState {
                 log_info!(
                     "v2: bound zwlr_foreign_toplevel_manager_v1 (v{bound_version}) for per-window contexts"
                 );
-            } else {
+            } else if !self.bind_plasma_window_mgmt("v2", registry, qh) {
                 log_info!(
                     "v2: zwlr_foreign_toplevel_manager_v1 unavailable; using single fallback context"
                 );
@@ -200,6 +231,11 @@ impl AppState {
                 return Err("missing zwp_input_method_v1 global".to_string());
             };
             self.backend = ActiveBackend::V1(V1State::new(im_v1));
+            if !self.bind_plasma_window_mgmt("v1", registry, qh) {
+                log_info!(
+                    "v1: org_kde_plasma_window_management unavailable (launch via KDE Virtual Keyboard with xuche-kde.desktop for per-window contexts); using single fallback context"
+                );
+            }
             Ok("zwp_input_method_v1")
         }
     }
@@ -220,13 +256,21 @@ impl AppState {
         }
     }
 
-    /// Reconciles active daemon context after `foreign_toplevel` changes while IM is active.
+    /// Reconciles active daemon context after toplevel/window focus changes while IM is active.
     fn reconcile_context(&mut self) {
         if let Some(flush) = self.router.reconcile_context() {
-            if let ActiveBackend::V2(ref mut v2) = self.backend {
-                if !v2.is_sensitive() {
-                    v2.apply_response(&flush);
+            match self.backend {
+                ActiveBackend::V1(ref mut v1) => {
+                    if !v1.is_sensitive() {
+                        v1.apply_response(&flush);
+                    }
                 }
+                ActiveBackend::V2(ref mut v2) => {
+                    if !v2.is_sensitive() {
+                        v2.apply_response(&flush);
+                    }
+                }
+                ActiveBackend::None => {}
             }
         }
     }
@@ -467,6 +511,11 @@ impl Dispatch<WlRegistry, ()> for AppState {
                 {
                     state.globals.foreign_toplevel_global = Some((name, version));
                 }
+                s if s == OrgKdePlasmaWindowManagement::interface().name
+                    && state.globals.plasma_window_mgmt_global.is_none() =>
+                {
+                    state.globals.plasma_window_mgmt_global = Some((name, version));
+                }
                 _ => {}
             }
         }
@@ -590,6 +639,77 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppState {
                     handle.destroy();
                     state.router.on_toplevel_closed(tid);
                 } else {
+                    proxy.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// --- org_kde_plasma_window_management (per-window context routing for KDE KWin) ---
+
+impl Dispatch<OrgKdePlasmaWindowManagement, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        proxy: &OrgKdePlasmaWindowManagement,
+        event: org_kde_plasma_window_management::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let use_uuid =
+            proxy.version() >= org_kde_plasma_window_management::EVT_WINDOW_WITH_UUID_SINCE;
+        match event {
+            org_kde_plasma_window_management::Event::WindowWithUuid { uuid, .. } if use_uuid => {
+                let tid = state.router.on_toplevel_created();
+                let window = proxy.get_window_by_uuid(uuid, qh, ());
+                state.plasma_windows.insert(window.id(), (tid, window));
+            }
+            org_kde_plasma_window_management::Event::Window { id } if !use_uuid => {
+                let tid = state.router.on_toplevel_created();
+                let window = proxy.get_window(id, qh, ());
+                state.plasma_windows.insert(window.id(), (tid, window));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<OrgKdePlasmaWindow, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        proxy: &OrgKdePlasmaWindow,
+        event: org_kde_plasma_window::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            org_kde_plasma_window::Event::AppIdChanged { app_id } => {
+                if let Some(&(tid, _)) = state.plasma_windows.get(&proxy.id()) {
+                    state.router.on_toplevel_app_id(tid, app_id);
+                }
+            }
+            org_kde_plasma_window::Event::StateChanged { flags } => {
+                if let Some(&(tid, _)) = state.plasma_windows.get(&proxy.id()) {
+                    state
+                        .router
+                        .on_toplevel_state_immediate(tid, parse_plasma_active_state(flags));
+                }
+            }
+            org_kde_plasma_window::Event::InitialState => {
+                if let Some(&(tid, _)) = state.plasma_windows.get(&proxy.id()) {
+                    state.router.on_toplevel_done(tid);
+                }
+            }
+            org_kde_plasma_window::Event::Unmapped => {
+                if let Some((tid, window)) = state.plasma_windows.remove(&proxy.id()) {
+                    if window.version() >= org_kde_plasma_window::REQ_DESTROY_SINCE {
+                        window.destroy();
+                    }
+                    state.router.on_toplevel_closed(tid);
+                } else if proxy.version() >= org_kde_plasma_window::REQ_DESTROY_SINCE {
                     proxy.destroy();
                 }
             }
@@ -988,12 +1108,21 @@ fn main() -> ExitCode {
         }
     }
 
-    // Populate already-open toplevels and their initial `Activated` state before
-    // entering the main loop so the very first `v2 Activate` maps to the active window.
+    // Populate already-open windows and their initial active state before
+    // entering the main loop so the very first IM Activate maps to the active window.
     if state.foreign_toplevel_mgr.is_some() {
         if let Err(err) = event_queue.roundtrip(&mut state) {
             log_error!("initial foreign_toplevel roundtrip failed: {err}");
             return ExitCode::FAILURE;
+        }
+    } else if state.plasma_window_mgmt.is_some() {
+        // Roundtrip 1 receives `window_with_uuid`/`window` and sends `get_window*`;
+        // Roundtrip 2 receives each window's `app_id_changed`, `state_changed`, and `initial_state`.
+        for step in 1..=2 {
+            if let Err(err) = event_queue.roundtrip(&mut state) {
+                log_error!("initial plasma_window_management roundtrip #{step} failed: {err}");
+                return ExitCode::FAILURE;
+            }
         }
     }
 

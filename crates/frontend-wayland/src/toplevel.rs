@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use client_sdk::{InputClient, MultiContextClient};
 use protocol::{KeyResponse, Modifiers};
+use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window_management::State as PlasmaWindowState;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::State as ToplevelState;
 
 use crate::log::log_debug;
@@ -49,6 +50,12 @@ pub fn parse_activated_state(raw: &[u8]) -> bool {
         .0
         .iter()
         .any(|&chunk| u32::from_ne_bytes(chunk) == activated_val)
+}
+
+/// Parses the bitfield payload of `org_kde_plasma_window::state_changed`
+/// and returns `true` if `org_kde_plasma_window_management::state::active` (`0x1`) is set.
+pub const fn parse_plasma_active_state(flags: u32) -> bool {
+    (flags & (PlasmaWindowState::Active as u32)) != 0
 }
 
 #[derive(Debug, Default)]
@@ -313,6 +320,15 @@ impl<B: ContextBackend> ContextRouter<B> {
         }
     }
 
+    /// Applies a non-double-buffered window activation update immediately
+    /// (used by KDE `org_kde_plasma_window::state_changed`).
+    pub fn on_toplevel_state_immediate(&mut self, id: ToplevelId, activated: bool) {
+        self.tracker.on_state(id, activated);
+        if self.tracker.on_done(id) && self.im_active {
+            self.context_dirty = true;
+        }
+    }
+
     pub fn on_toplevel_closed(&mut self, id: ToplevelId) {
         let active_changed = self.tracker.on_closed(id);
         let key = ContextKey::Toplevel(id);
@@ -521,6 +537,77 @@ mod tests {
         ])));
         // Trailing truncated bytes must not panic.
         assert!(!parse_activated_state(&[2, 0]));
+    }
+
+    #[test]
+    fn parse_plasma_active_state_checks_active_bit_only() {
+        assert!(!parse_plasma_active_state(0));
+        assert!(!parse_plasma_active_state(
+            PlasmaWindowState::Minimized as u32 | PlasmaWindowState::Maximized as u32
+        ));
+        assert!(parse_plasma_active_state(PlasmaWindowState::Active as u32));
+        assert!(parse_plasma_active_state(
+            PlasmaWindowState::Active as u32
+                | PlasmaWindowState::Maximized as u32
+                | PlasmaWindowState::Skiptaskbar as u32
+        ));
+    }
+
+    #[test]
+    fn plasma_immediate_state_changed_unmapped_before_initial_state_and_consecutive_activate_race()
+    {
+        let mut router = ContextRouter::new(MockBackend::default());
+        let win_a = router.on_toplevel_created();
+        let win_b = router.on_toplevel_created();
+        let ephemeral = router.on_toplevel_created();
+
+        // Ephemeral window closes (`unmapped`) BEFORE `initial_state`: must clean up cleanly
+        // and any subsequent `initial_state` (`on_toplevel_done`) must be a safe no-op.
+        router.on_toplevel_closed(ephemeral);
+        router.on_toplevel_done(ephemeral);
+        assert_eq!(router.tracker().len(), 2);
+
+        // Initial active window A via `state_changed(Active)` + `initial_state`.
+        router.on_toplevel_app_id(win_a, "org.kde.kwrite".into());
+        router.on_toplevel_state_immediate(win_a, true);
+        router.on_toplevel_done(win_a);
+        assert!(router.focus_in());
+        assert_eq!(router.focused_context(), Some(ContextKey::Toplevel(win_a)));
+
+        // KWin consecutive Activate (without Deactivate -> `transition_activate` calls
+        // `focus_out` then `focus_in`) arriving BEFORE plasma `state_changed` for win_b.
+        let _ = router.focus_out();
+        assert!(router.focus_in()); // Provisional win_a
+        router.on_toplevel_app_id(win_b, "firefox".into());
+        router.on_toplevel_state_immediate(win_a, false);
+        router.on_toplevel_state_immediate(win_b, true);
+
+        // Batch-end reconcile switches win_a -> win_b directly without touching Fallback.
+        assert_eq!(router.reconcile_context(), Some(KeyResponse::bypass()));
+        assert_eq!(router.focused_context(), Some(ContextKey::Toplevel(win_b)));
+
+        // Same-batch `state_changed` BEFORE KWin consecutive Activate (`focus_out -> focus_in`):
+        // must flush win_b and immediately bind win_a with zero extra reconcile.
+        router.on_toplevel_state_immediate(win_b, false);
+        router.on_toplevel_state_immediate(win_a, true);
+        let _ = router.focus_out();
+        assert!(router.focus_in());
+        assert_eq!(router.reconcile_context(), None);
+        assert_eq!(router.focused_context(), Some(ContextKey::Toplevel(win_a)));
+
+        assert_eq!(
+            router.backend().ops,
+            vec![
+                Op::Destroy(ephemeral.0),
+                Op::FocusIn(win_a.0),
+                Op::FocusOut(win_a.0),
+                Op::FocusIn(win_a.0),
+                Op::FocusOut(win_a.0),
+                Op::FocusIn(win_b.0),
+                Op::FocusOut(win_b.0),
+                Op::FocusIn(win_a.0),
+            ]
+        );
     }
 
     #[test]
@@ -947,6 +1034,92 @@ mod tests {
             let back_a = router.key_event(0, b'r' as u32, Modifiers::empty(), true);
             assert!(back_a.handled);
             assert_eq!(back_a.preedit.as_deref(), Some("ㄱ"));
+        });
+
+        rt.block_on(async {
+            while !test_handle.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            running.shutdown().await;
+        });
+        test_handle.join().expect("test thread");
+    }
+
+    #[test]
+    fn real_daemon_kde_v1_consecutive_activate_isolates_per_context_and_cleans_up_on_unmapped() {
+        let dir = TempSocketDir::new("kde-v1");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        let running = rt
+            .block_on(async {
+                daemon::start_server(
+                    &dir.0,
+                    Config {
+                        mode_scope: ModeScope::PerContext,
+                        initial_mode: InputMode::Latin,
+                        ..Config::default()
+                    },
+                )
+            })
+            .expect("start daemon");
+
+        let socket_dir = dir.0.clone();
+        let test_handle = std::thread::spawn(move || {
+            let mut sub =
+                OutputSubscriber::connect_in_dir(&socket_dir).expect("connect subscriber");
+            sub.set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("set timeout");
+
+            let client = MultiContextClient::with_socket_dir(&socket_dir, ProtocolKind::Wayland);
+            let mut router = ContextRouter::new(client);
+
+            let kwrite = router.on_toplevel_created();
+            let firefox = router.on_toplevel_created();
+
+            router.on_toplevel_state_immediate(kwrite, true);
+            wait_subscriber_ready(&mut router, &mut sub);
+
+            // Focus KWrite -> toggle Hangul -> compose 'ㄱ'.
+            assert!(router.focus_in());
+            assert!(
+                router
+                    .key_event(0, keysym::HANGUL, Modifiers::empty(), true)
+                    .handled
+            );
+            let r_kwrite = router.key_event(0, b'r' as u32, Modifiers::empty(), true);
+            assert_eq!(r_kwrite.preedit.as_deref(), Some("ㄱ"));
+
+            // KWin consecutive Activate (focus_out -> focus_in) before Plasma state_changed:
+            let _ = drain_mode_events(&mut sub);
+            let flush = router.focus_out();
+            assert_eq!(flush.commit.as_deref(), Some("ㄱ"));
+            assert!(router.focus_in()); // Provisional kwrite
+            router.on_toplevel_state_immediate(kwrite, false);
+            router.on_toplevel_state_immediate(firefox, true);
+            let _ = router.reconcile_context();
+
+            // Tray mode reconciles to Latin for Firefox before typing.
+            assert_eq!(
+                drain_mode_events(&mut sub).last().copied(),
+                Some(InputMode::Latin)
+            );
+            assert!(
+                !router
+                    .key_event(0, b'r' as u32, Modifiers::empty(), true)
+                    .handled
+            );
+
+            // Close both windows (`unmapped`) -> 0 leaked daemon contexts.
+            let _ = router.focus_out();
+            router.on_toplevel_closed(firefox);
+            router.on_toplevel_closed(kwrite);
+            assert_eq!(
+                query_status(&socket_dir).expect("status").active_contexts,
+                0
+            );
         });
 
         rt.block_on(async {

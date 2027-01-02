@@ -5,6 +5,8 @@
 #   3. Update `Exec=` below to your installed or local path to `xuche-wayland`
 #   4. Ensure `xuche-daemon` is running, then select "xuche (Wayland)" in
 #      KDE System Settings -> Keyboard -> Virtual Keyboard.
+#      (KWin only exposes `org_kde_plasma_window_management` for per-window
+#      `mode_scope = "per_context"` when launched via this `.desktop` entry.)
 
 [Desktop Entry]
 Name=xuche (Wayland)
@@ -13,3 +15,4 @@ Exec=/usr/bin/xuche-wayland
 Type=Application
 NoDisplay=true
 X-KDE-Wayland-VirtualKeyboard=true
+X-KDE-Wayland-Interfaces=org_kde_plasma_window_management;
