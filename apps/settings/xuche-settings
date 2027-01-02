@@ -8,12 +8,32 @@ from pathlib import Path
 import sys
 
 
+def _module_search_paths(script_path: Path) -> list[Path]:
+    """Returns candidate directories containing `xuche_settings/` in priority order:
+
+    1. `$XUCHE_DATA_DIR` (explicit override)
+    2. `script_path.parent` (local repo / dev layout)
+    3. `script_path.parent.parent / "share" / "xuche"` (FHS `/usr`, `/usr/local`, Nix `$out`)
+    """
+    candidates: list[Path] = []
+    data_dir = os.environ.get("XUCHE_DATA_DIR", "").strip()
+    if data_dir:
+        candidates.append(Path(data_dir))
+    candidates.append(script_path.parent)
+    candidates.append(script_path.parent.parent / "share" / "xuche")
+    return candidates
+
+
 def main() -> int:
-    # Resolve symlinks so `~/.local/bin/xuche-settings` finds sibling `xuche_settings/`.
+    # Resolve symlinks so `~/.local/bin/xuche-settings` or `/usr/bin/xuche-settings`
+    # locates `xuche_settings/` in dev or FHS/Nix split-install layouts.
     script_path = Path(os.path.realpath(__file__))
-    app_dir = str(script_path.parent)
-    if app_dir not in sys.path:
-        sys.path.insert(0, app_dir)
+    for candidate in reversed(_module_search_paths(script_path)):
+        if candidate.is_dir():
+            path_str = str(candidate)
+            if path_str in sys.path:
+                sys.path.remove(path_str)
+            sys.path.insert(0, path_str)
 
     from xuche_settings.app import run_app
 

@@ -261,6 +261,12 @@ fn run_start(
         }
     }
 
+    if frontends.contains(&FrontendKind::Ibus) && is_gnome_desktop() {
+        eprintln!(
+            "xuche: warning: GNOME session detected; standalone `xuche-ibus` may conflict with GNOME's `ibus-daemon` (prefer `xuche start --activate-ibus` with `xuche-ibus-engine`)"
+        );
+    }
+
     for &kind in frontends {
         match start_frontend(kind, socket_dir, log_path) {
             Ok(FrontendStartOutcome::AlreadyRunning(pid)) => {
@@ -290,6 +296,13 @@ fn run_start(
     }
 
     ExitCode::SUCCESS
+}
+
+fn is_gnome_desktop() -> bool {
+    env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("gnome")
 }
 
 fn run_stop(socket_dir: &Path) -> ExitCode {

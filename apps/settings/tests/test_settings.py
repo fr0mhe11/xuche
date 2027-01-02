@@ -367,5 +367,65 @@ class GtkModuleImportTests(unittest.TestCase):
         )
 
 
+class EntrypointSearchPathTests(unittest.TestCase):
+    """Verifies `xuche-settings` resolves `xuche_settings/` in split FHS and override layouts."""
+
+    def test_split_fhs_install_and_data_dir_override(self) -> None:
+        src_script = REPO_ROOT / "apps" / "settings" / "xuche-settings"
+        with tempfile.TemporaryDirectory(prefix="xuche-fhs-") as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            share_pkg = root / "share" / "xuche" / "xuche_settings"
+            override_dir = root / "custom-data"
+            override_pkg = override_dir / "xuche_settings"
+            bin_dir.mkdir(parents=True)
+            share_pkg.mkdir(parents=True)
+            override_pkg.mkdir(parents=True)
+
+            installed_script = bin_dir / "xuche-settings"
+            installed_script.write_text(src_script.read_text(encoding="utf-8"), encoding="utf-8")
+
+            (share_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (share_pkg / "app.py").write_text(
+                "def run_app(argv, script_path=None):\n"
+                "    print('loaded:share')\n"
+                "    return 0\n",
+                encoding="utf-8",
+            )
+            (override_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (override_pkg / "app.py").write_text(
+                "def run_app(argv, script_path=None):\n"
+                "    print('loaded:override')\n"
+                "    return 0\n",
+                encoding="utf-8",
+            )
+
+            # 1. Split FHS install: `<prefix>/bin/xuche-settings` finds `<prefix>/share/xuche/xuche_settings`.
+            clean_env = {k: v for k, v in os.environ.items() if k != "XUCHE_DATA_DIR"}
+            clean_env.pop("PYTHONPATH", None)
+            proc_share = subprocess.run(
+                [sys.executable, str(installed_script)],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_share.returncode, 0, msg=proc_share.stderr)
+            self.assertEqual(proc_share.stdout.strip(), "loaded:share")
+
+            # 2. `XUCHE_DATA_DIR` takes highest precedence over both sibling and `share/xuche`.
+            override_env = dict(clean_env)
+            override_env["XUCHE_DATA_DIR"] = str(override_dir)
+            proc_override = subprocess.run(
+                [sys.executable, str(installed_script)],
+                env=override_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_override.returncode, 0, msg=proc_override.stderr)
+            self.assertEqual(proc_override.stdout.strip(), "loaded:override")
+
+
 if __name__ == "__main__":
     unittest.main()

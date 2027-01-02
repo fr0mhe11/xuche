@@ -61,8 +61,8 @@ Distributions differ in multi-arch library directories (`LIBDIR`):
 | GNOME IBus Engine | `xuche-ibus-engine` | `${PREFIX}/bin/xuche-ibus-engine` | Invoked by `ibus-daemon` via `xuche.xml` |
 | Output CLI | `xuche-output-cli` | `${PREFIX}/bin/xuche-output-cli` | Event stream watcher |
 | Settings GUI | `xuche-settings` + `xuche_settings/` | `${PREFIX}/bin/xuche-settings` + `${PREFIX}/share/xuche/xuche_settings/` *(or Python `site-packages`)* | GTK4 + Libadwaita (`org.xuche.Settings`) |
-| C-ABI Shared Library | `libxuche_client.so` | `${LIBDIR}/libxuche_client.so` | Required by GTK3/GTK4/Qt6 plugins |
-| C-ABI Header | `xuche_client.h` | `${PREFIX}/include/xuche_client.h` | Optional `-dev` / `-devel` subpackage |
+| C-ABI Shared Library (Runtime) | `libxuche_client.so.0` | `${LIBDIR}/libxuche_client.so.0` | Build with `XUCHE_SONAME=libxuche_client.so.0` (Linux `DT_SONAME`, required by `lintian`/`rpmlint`) |
+| C-ABI Dev Symlink & Header | `libxuche_client.so` + `xuche_client.h` | `${LIBDIR}/libxuche_client.so` → `libxuche_client.so.0`<br>`${PREFIX}/include/xuche_client.h` | `-dev` / `-devel` subpackage (unversioned `.so` symlink + C header) |
 | GTK3 IM Module | `im-xuche.so` | `${LIBDIR}/gtk-3.0/3.0.0/immodules/im-xuche.so` | Run `gtk-query-immodules-3.0 --update-cache` (or `-64`) in distro postinst/postrm triggers |
 | GTK4 IM Module | `libim-xuche.so` | `${LIBDIR}/gtk-4.0/4.0.0/immodules/libim-xuche.so` | Loaded via GIO extension point (`gtk-im-module`) |
 | Qt6 IM Plugin | `libxucheplatforminputcontextplugin.so` | `${LIBDIR}/qt6/plugins/platforminputcontexts/libxucheplatforminputcontextplugin.so` | Qt6 `QPlatformInputContextFactoryInterface` (`xuche.json`) |
@@ -70,7 +70,13 @@ Distributions differ in multi-arch library directories (`LIBDIR`):
 | KDE Virtual Keyboard | `xuche-kde.desktop` | `${PREFIX}/share/applications/xuche-kde.desktop` | Generated from `scripts/xuche-kde.desktop` with `Exec=${PREFIX}/bin/xuche-wayland` |
 | Settings Desktop Entry | `xuche-settings.desktop` | `${PREFIX}/share/applications/xuche-settings.desktop` | `StartupWMClass=org.xuche.Settings` |
 
-### Distribution Build Hygiene (No Local `RPATH`)
-- Local development builds (`frontends/gtk/Makefile` and `frontends/qt/CMakeLists.txt`) embed a local `RPATH` pointing to `target/{debug,release}` so developers can run `test-local.sh` without installing to `/usr`.
-- **Packaged builds (PPA / OBS / RPM / DEB) MUST omit local `RPATH`** (e.g., pass `XUCHE_NO_RPATH=1` / `-DCMAKE_SKIP_BUILD_RPATH=ON -DCMAKE_SKIP_INSTALL_RPATH=ON`) so `im-xuche.so`, `libim-xuche.so`, and `libxucheplatforminputcontextplugin.so` resolve `libxuche_client.so` cleanly from the system `${LIBDIR}` via standard dynamic linker (`ldconfig`), satisfying Debian Lintian / openSUSE rpmlint policies.
-- Nix Flake builds are the sole exception where Nix's store-path `RUNPATH` (`$out/lib`) is managed automatically by `stdenv` / `patchelf`.
+### Distribution Build Hygiene (ELF `SONAME` & No Local `RPATH`)
+- **Versioned ELF `SONAME` (`XUCHE_SONAME`):**
+  - Rust `cdylib` builds do not embed `DT_SONAME` by default. Packaged builds (DEB/RPM/Flake) MUST pass `XUCHE_SONAME=libxuche_client.so.0` when building `client-sdk-ffi` (handled by `crates/client-sdk-ffi/build.rs`), install the real library as `${LIBDIR}/libxuche_client.so.0` in the runtime package, and ship `${LIBDIR}/libxuche_client.so` (symlink) + `${PREFIX}/include/xuche_client.h` in `-dev`/`-devel`.
+  - Local development builds leave `XUCHE_SONAME` unset so `frontends/{gtk,qt}/test-local.sh` continues linking directly against `target/{debug,release}/libxuche_client.so`.
+- **No Local `RPATH`:**
+  - Local development builds (`frontends/gtk/Makefile` and `frontends/qt/CMakeLists.txt`) embed a local `RPATH` pointing to `target/{debug,release}` so developers can run `test-local.sh` without installing to `/usr`.
+  - **Packaged builds (PPA / OBS / RPM / DEB) MUST omit local `RPATH`** (pass `XUCHE_NO_RPATH=1` for GTK and `-DCMAKE_SKIP_BUILD_RPATH=ON -DCMAKE_SKIP_INSTALL_RPATH=ON` for Qt6) so `im-xuche.so`, `libim-xuche.so`, and `libxucheplatforminputcontextplugin.so` resolve `libxuche_client.so.0` cleanly from the system `${LIBDIR}` via standard dynamic linker (`ldconfig`), satisfying Debian Lintian / openSUSE rpmlint policies.
+  - Nix Flake builds are the sole exception where Nix's store-path `RUNPATH` (`$out/lib`) is managed automatically by `stdenv` / `patchelf`.
+- **Python `xuche-settings` Module Resolution:**
+  - `xuche-settings` resolves `xuche_settings/` in strict order: `$XUCHE_DATA_DIR` → sibling dir (local dev) → `<prefix>/share/xuche` (FHS `/usr`, `/usr/local`, and Nix `$out`).
