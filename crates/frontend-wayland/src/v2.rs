@@ -1,6 +1,7 @@
 //! wlroots/Hyprland/Sway `zwp_input_method_v2` + `zwp_virtual_keyboard_v1` backend.
 
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 use client_sdk::InputClient;
 use protocol::KeyResponse;
@@ -8,7 +9,7 @@ use wayland_client::protocol::wl_keyboard::KeymapFormat;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{QueueHandle, WEnum};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
-    ContentHint, ContentPurpose,
+    ChangeCause, ContentHint, ContentPurpose,
 };
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2;
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
@@ -16,12 +17,16 @@ use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Zw
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
-use crate::log::{log_info, log_warn};
+use crate::log::{log_debug, log_info, log_warn};
 use crate::xkb::XkbHandler;
 use crate::AppState;
 
 /// Raw `zwp_text_input_v3::ContentHint::HiddenText` bit (`0x40`).
 const CONTENT_HINT_HIDDEN_TEXT_BIT: u32 = 0x40;
+
+/// 1-frame (16ms) fallback timeout for deferred identical preedits (`ㄱ + ㄱ`)
+/// on clients that do not emit a post-commit `zwp_text_input_v3.commit()` ack.
+const DEFERRED_PREEDIT_FALLBACK: Duration = Duration::from_millis(16);
 
 /// Returns `true` when v2 `content_type` marks a password, PIN, or hidden-text
 /// field that MUST bypass IME composition immediately.
@@ -43,13 +48,16 @@ pub fn is_sensitive_content_v2(
     sensitive_purpose || hidden_text
 }
 
-/// Tracks double-buffered `activate`/`deactivate`/`content_type` events before `done`.
+/// Tracks double-buffered `activate`/`deactivate`/`content_type`/`text_change_cause`
+/// events before `done`.
 #[derive(Debug, Default, Clone, Copy)]
 struct PendingState {
     saw_activate: bool,
     saw_deactivate: bool,
     last_is_activate: bool,
     content_type_sensitive: Option<bool>,
+    other_change_cause: bool,
+    saw_surrounding_text: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +65,8 @@ struct DoneTransition {
     should_deactivate: bool,
     should_activate: bool,
     next_sensitive: bool,
+    other_change_cause: bool,
+    saw_surrounding_text: bool,
 }
 
 impl PendingState {
@@ -72,6 +82,14 @@ impl PendingState {
 
     fn set_content_type(&mut self, sensitive: bool) {
         self.content_type_sensitive = Some(sensitive);
+    }
+
+    fn set_text_change_cause(&mut self, other: bool) {
+        self.other_change_cause = other;
+    }
+
+    fn mark_surrounding_text(&mut self) {
+        self.saw_surrounding_text = true;
     }
 
     /// Resolves state transitions upon `done` and resets pending flags.
@@ -99,13 +117,177 @@ impl PendingState {
             self.content_type_sensitive.unwrap_or(currently_sensitive)
         };
 
+        let other_change_cause = self.other_change_cause;
+        let saw_surrounding_text = self.saw_surrounding_text;
         *self = Self::default();
         DoneTransition {
             should_deactivate,
             should_activate,
             next_sensitive,
+            other_change_cause,
+            saw_surrounding_text,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum V2PreeditOp {
+    /// Do not stage `set_preedit_string`.
+    None,
+    /// Stage empty preedit with initial `(0, 0)` cursor offsets (never `(-1, -1)`).
+    Clear,
+    /// Stage non-empty preedit with caret at the end `(byte_len, byte_len)`.
+    Set(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct V2CommitPlan {
+    commit: Option<String>,
+    preedit: V2PreeditOp,
+    /// Identical preedit repeat (`ㄱ + ㄱ`) deferred until the client's
+    /// `zwp_text_input_v3.commit()` triggers `v2::Event::Done` (or 16ms fallback)
+    /// so Chromium's `ZwpTextInputWrapperV3::OnDone` sees two distinct `done()` frames.
+    deferred_preedit: Option<String>,
+    cancel_deferred: bool,
+    next_last_preedit: String,
+    should_commit: bool,
+}
+
+/// Pure planner translating `(last_preedit, has_deferred, KeyResponse)` into exact
+/// `zwp_input_method_v2` requests.
+///
+/// Under v2 double-buffered semantics:
+/// - A bare `commit` with no state changes can wipe selected text in Firefox/Chromium,
+///   so `should_commit` is `true` ONLY when `commit_string` or `preedit` actually changed.
+/// - Non-empty preedit places `(cursor_begin, cursor_end)` at `(byte_len, byte_len)` so
+///   GTK3/Firefox and Qt6/FeatherPad render the caret *after* the composing Hangul syllable
+///   instead of before it (`ㄱㄴ|ㄷ`).
+/// - Identical preedit repeat (`commit.is_some() && last_preedit == new_preedit`) emits
+///   `commit_string + preedit("", 0, 0)` first and defers the identical `new_preedit`
+///   until `Event::Done` (serial-matched) or the 16ms fallback timer.
+fn plan_v2_response(last_preedit: &str, has_deferred: bool, resp: &KeyResponse) -> V2CommitPlan {
+    let commit = resp.commit.as_deref().filter(|c| !c.is_empty());
+    let preedit_update = resp.preedit.as_deref();
+
+    if commit.is_none() && preedit_update.is_none() {
+        // Benign KeyRelease or lone modifier: do NOT emit a bare commit and do NOT
+        // cancel an in-flight deferred identical preedit.
+        return V2CommitPlan {
+            commit: None,
+            preedit: V2PreeditOp::None,
+            deferred_preedit: None,
+            cancel_deferred: false,
+            next_last_preedit: last_preedit.to_string(),
+            should_commit: false,
+        };
+    }
+
+    if let Some(commit_text) = commit {
+        match preedit_update {
+            Some(new_p) if !new_p.is_empty() => {
+                if !last_preedit.is_empty() && last_preedit == new_p {
+                    // Identical preedit repeat (e.g. ㄱ + ㄱ): split into two done() frames
+                    // so Chromium's ZwpTextInputWrapperV3 does not drop the second ㄱ.
+                    return V2CommitPlan {
+                        commit: Some(commit_text.to_string()),
+                        preedit: V2PreeditOp::Clear,
+                        deferred_preedit: Some(new_p.to_string()),
+                        cancel_deferred: true,
+                        next_last_preedit: String::new(),
+                        should_commit: true,
+                    };
+                }
+                return V2CommitPlan {
+                    commit: Some(commit_text.to_string()),
+                    preedit: V2PreeditOp::Set(new_p.to_string()),
+                    deferred_preedit: None,
+                    cancel_deferred: true,
+                    next_last_preedit: new_p.to_string(),
+                    should_commit: true,
+                };
+            }
+            Some(_) => {
+                let preedit = if !last_preedit.is_empty() {
+                    V2PreeditOp::Clear
+                } else {
+                    V2PreeditOp::None
+                };
+                return V2CommitPlan {
+                    commit: Some(commit_text.to_string()),
+                    preedit,
+                    deferred_preedit: None,
+                    cancel_deferred: true,
+                    next_last_preedit: String::new(),
+                    should_commit: true,
+                };
+            }
+            None => {
+                // `commit` resets pending preedit in v2, so re-stage any surviving preedit.
+                let preedit = if !last_preedit.is_empty() {
+                    V2PreeditOp::Set(last_preedit.to_string())
+                } else {
+                    V2PreeditOp::None
+                };
+                return V2CommitPlan {
+                    commit: Some(commit_text.to_string()),
+                    preedit,
+                    deferred_preedit: None,
+                    cancel_deferred: true,
+                    next_last_preedit: last_preedit.to_string(),
+                    should_commit: true,
+                };
+            }
+        }
+    }
+
+    // `commit` is None and `preedit_update` is Some(new_p).
+    let new_p = preedit_update.unwrap_or_default();
+    if new_p.is_empty() {
+        if !last_preedit.is_empty() {
+            V2CommitPlan {
+                commit: None,
+                preedit: V2PreeditOp::Clear,
+                deferred_preedit: None,
+                cancel_deferred: true,
+                next_last_preedit: String::new(),
+                should_commit: true,
+            }
+        } else {
+            // Client preedit is already empty (e.g. cancelled an un-flushed deferred preedit).
+            V2CommitPlan {
+                commit: None,
+                preedit: V2PreeditOp::None,
+                deferred_preedit: None,
+                cancel_deferred: has_deferred,
+                next_last_preedit: String::new(),
+                should_commit: false,
+            }
+        }
+    } else if !has_deferred && new_p == last_preedit {
+        V2CommitPlan {
+            commit: None,
+            preedit: V2PreeditOp::None,
+            deferred_preedit: None,
+            cancel_deferred: false,
+            next_last_preedit: last_preedit.to_string(),
+            should_commit: false,
+        }
+    } else {
+        V2CommitPlan {
+            commit: None,
+            preedit: V2PreeditOp::Set(new_p.to_string()),
+            deferred_preedit: None,
+            cancel_deferred: true,
+            next_last_preedit: new_p.to_string(),
+            should_commit: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DeferredPreedit {
+    text: String,
+    deadline: Instant,
 }
 
 pub struct V2State {
@@ -118,6 +300,7 @@ pub struct V2State {
     serial: u32,
     keymap_sent: bool,
     last_preedit: String,
+    deferred_preedit: Option<DeferredPreedit>,
 }
 
 impl V2State {
@@ -141,6 +324,7 @@ impl V2State {
             serial: 0,
             keymap_sent: false,
             last_preedit: String::new(),
+            deferred_preedit: None,
         }
     }
 
@@ -161,12 +345,54 @@ impl V2State {
     }
 
     pub fn on_content_type(&mut self, hint: WEnum<ContentHint>, purpose: WEnum<ContentPurpose>) {
-        self.pending
-            .set_content_type(is_sensitive_content_v2(hint, purpose));
+        let sensitive = is_sensitive_content_v2(hint, purpose);
+        log_debug!("v2: content_type hint={hint:?} purpose={purpose:?} sensitive={sensitive}");
+        self.pending.set_content_type(sensitive);
     }
 
-    /// Applies pending `activate`/`deactivate`/`content_type` transitions and increments
-    /// the `done` serial.
+    pub fn on_surrounding_text(&mut self, text_len: usize, cursor: u32, anchor: u32) {
+        self.pending.mark_surrounding_text();
+        if self.sensitive_content {
+            log_debug!("v2: surrounding_text [REDACTED]");
+        } else {
+            log_debug!(
+                "v2: surrounding_text bytes={text_len} cursor={cursor} anchor={anchor}"
+            );
+        }
+    }
+
+    pub fn on_text_change_cause(&mut self, cause: WEnum<ChangeCause>) {
+        let is_other = matches!(cause, WEnum::Value(ChangeCause::Other));
+        log_debug!("v2: text_change_cause cause={cause:?} is_other={is_other}");
+        self.pending.set_text_change_cause(is_other);
+    }
+
+    /// Returns duration until a deferred identical preedit fallback must fire,
+    /// or `None` when idle.
+    pub fn deferred_preedit_timeout(&self, now: Instant) -> Option<Duration> {
+        self.deferred_preedit
+            .as_ref()
+            .map(|d| d.deadline.saturating_duration_since(now))
+    }
+
+    /// Flushes a deferred identical preedit if its 1-frame fallback deadline elapsed.
+    pub fn poll_deferred_preedit(&mut self, now: Instant) {
+        let is_due = self
+            .deferred_preedit
+            .as_ref()
+            .is_some_and(|d| now >= d.deadline);
+        if !is_due {
+            return;
+        }
+        if let Some(deferred) = self.deferred_preedit.take() {
+            if self.active && !self.sensitive_content {
+                self.flush_deferred_preedit(deferred, "FallbackTimer");
+            }
+        }
+    }
+
+    /// Applies pending `activate`/`deactivate`/`content_type`/`text_change_cause`
+    /// transitions and increments the `done` serial.
     ///
     /// Returns `true` if key repeat must be cancelled (on deactivate or transition
     /// into a password/PIN field).
@@ -175,7 +401,21 @@ impl V2State {
         let was_sensitive = self.sensitive_content;
         let tr = self.pending.take(self.active, was_sensitive);
 
+        log_debug!(
+            "v2: done serial={} active={} deact={} act={} sens={}->{} other_cause={} surr={} deferred={}",
+            self.serial,
+            self.active,
+            tr.should_deactivate,
+            tr.should_activate,
+            was_sensitive,
+            tr.next_sensitive,
+            tr.other_change_cause,
+            tr.saw_surrounding_text,
+            self.deferred_preedit.is_some(),
+        );
+
         if tr.should_deactivate {
+            self.deferred_preedit = None;
             let _ = client.focus_out();
             self.last_preedit.clear();
             self.active = false;
@@ -184,6 +424,7 @@ impl V2State {
         }
 
         if tr.should_activate {
+            self.deferred_preedit = None;
             self.last_preedit.clear();
             let _ = client.focus_in();
             self.active = true;
@@ -194,11 +435,48 @@ impl V2State {
             self.active && !tr.should_activate && !was_sensitive && tr.next_sensitive;
         self.sensitive_content = tr.next_sensitive;
         if became_sensitive_in_place {
+            self.deferred_preedit = None;
             let flush = client.reset();
             self.apply_response(&flush);
+            return true;
         }
 
-        tr.should_deactivate || became_sensitive_in_place
+        // External text/cursor change inside the same focused field (e.g. clicking
+        // elsewhere in the editor without deactivate): reset daemon composition and
+        // clear any active preedit so stale Hangul does not merge at the new cursor.
+        if self.active
+            && !tr.should_activate
+            && !self.sensitive_content
+            && tr.other_change_cause
+        {
+            if !self.last_preedit.is_empty() || self.deferred_preedit.is_some() {
+                log_debug!(
+                    "v2: TextChangeCause::Other while composing (last_len={}, deferred={}) -> reset",
+                    self.last_preedit.len(),
+                    self.deferred_preedit.is_some()
+                );
+                let had_visible = !self.last_preedit.is_empty();
+                self.deferred_preedit = None;
+                let _ = client.reset();
+                self.last_preedit.clear();
+                if had_visible {
+                    self.im.set_preedit_string(String::new(), 0, 0);
+                    self.im.commit(self.serial);
+                }
+            }
+            return false;
+        }
+
+        // Event-driven ack for deferred identical preedit (`ㄱ + ㄱ`): the client's
+        // `zwp_text_input_v3.commit()` bumped `self.serial`, so Transaction 2 now
+        // delivers a serial-matched `done #2` in ~1-3ms.
+        if self.active && !tr.should_activate && !self.sensitive_content {
+            if let Some(deferred) = self.deferred_preedit.take() {
+                self.flush_deferred_preedit(deferred, "Done");
+            }
+        }
+
+        tr.should_deactivate
     }
 
     /// Duplicates the compositor keymap fd so both `zwp_virtual_keyboard_v1`
@@ -230,65 +508,80 @@ impl V2State {
         }
     }
 
-    /// Applies an atomic `KeyResponse` and commits once with `self.serial`.
-    ///
-    /// Under v2 double-buffered semantics, a bare `commit` with no state changes
-    /// can wipe selected text in Chromium/Firefox, so `commit` is sent ONLY when
-    /// `commit_string` or `preedit` actually changed.
+    /// Applies an atomic `KeyResponse` and commits once with `self.serial`
+    /// (splitting identical preedit repeats across `Event::Done` for Chromium).
     pub fn apply_response(&mut self, resp: &KeyResponse) {
-        let has_commit = resp.commit.as_deref().is_some_and(|c| !c.is_empty());
-        let preedit_update = resp.preedit.as_deref();
+        let plan = plan_v2_response(&self.last_preedit, self.deferred_preedit.is_some(), resp);
 
-        let preedit_changed = match preedit_update {
-            Some(new_p) => new_p != self.last_preedit,
-            None => false,
-        };
+        if plan.cancel_deferred {
+            self.deferred_preedit = None;
+        }
 
-        if !has_commit && !preedit_changed {
+        if !plan.should_commit {
+            self.last_preedit = plan.next_last_preedit;
             return;
         }
 
-        match preedit_update {
-            Some(text) if !text.is_empty() => {
-                // v2 cursor_begin / cursor_end are UTF-8 byte offsets.
-                self.im
-                    .set_preedit_string(text.to_string(), 0, text.len() as i32);
-                self.last_preedit.clear();
-                self.last_preedit.push_str(text);
-            }
-            Some(_) => {
-                if !self.last_preedit.is_empty() {
-                    self.im.set_preedit_string(String::new(), -1, -1);
-                    self.last_preedit.clear();
-                }
-            }
-            None => {
-                // A commit resets pending preedit in v2, so re-stage any surviving preedit.
-                if !self.last_preedit.is_empty() {
-                    self.im.set_preedit_string(
-                        self.last_preedit.clone(),
-                        0,
-                        self.last_preedit.len() as i32,
-                    );
-                }
-            }
+        if self.sensitive_content {
+            log_debug!("v2: apply serial={} [REDACTED]", self.serial);
+        } else {
+            log_debug!(
+                "v2: apply serial={} commit={:?} preedit={:?} deferred={:?}",
+                self.serial,
+                plan.commit,
+                plan.preedit,
+                plan.deferred_preedit,
+            );
         }
 
-        if let Some(ref commit) = resp.commit {
-            if !commit.is_empty() {
-                self.im.commit_string(commit.clone());
+        if let Some(commit) = plan.commit {
+            self.im.commit_string(commit);
+        }
+
+        match plan.preedit {
+            V2PreeditOp::Set(text) => {
+                // v2 cursor_begin / cursor_end are UTF-8 byte offsets; placing both at
+                // the end positions the caret *after* the composing Hangul syllable.
+                let byte_len = text.len() as i32;
+                self.im.set_preedit_string(text, byte_len, byte_len);
             }
+            V2PreeditOp::Clear => {
+                self.im.set_preedit_string(String::new(), 0, 0);
+            }
+            V2PreeditOp::None => {}
         }
 
         self.im.commit(self.serial);
+        self.last_preedit = plan.next_last_preedit;
+
+        if let Some(text) = plan.deferred_preedit {
+            self.deferred_preedit = Some(DeferredPreedit {
+                text,
+                deadline: Instant::now() + DEFERRED_PREEDIT_FALLBACK,
+            });
+        }
+    }
+
+    fn flush_deferred_preedit(&mut self, deferred: DeferredPreedit, trigger: &'static str) {
+        let byte_len = deferred.text.len() as i32;
+        log_debug!(
+            "v2: DeferredPreedit ({trigger}) serial={} text={:?} cursor=({byte_len},{byte_len})",
+            self.serial,
+            deferred.text,
+        );
+        self.im
+            .set_preedit_string(deferred.text.clone(), byte_len, byte_len);
+        self.im.commit(self.serial);
+        self.last_preedit = deferred.text;
     }
 
     /// Clears any locally tracked preedit on the client (used on Fail-Open daemon disconnect).
     pub fn clear_stale_preedit(&mut self) {
+        self.deferred_preedit = None;
         if self.last_preedit.is_empty() {
             return;
         }
-        self.im.set_preedit_string(String::new(), -1, -1);
+        self.im.set_preedit_string(String::new(), 0, 0);
         self.im.commit(self.serial);
         self.last_preedit.clear();
     }
@@ -368,6 +661,8 @@ mod tests {
                 should_deactivate: false,
                 should_activate: true,
                 next_sensitive: true,
+                other_change_cause: false,
+                saw_surrounding_text: false,
             }
         );
 
@@ -381,6 +676,8 @@ mod tests {
                 should_deactivate: true,
                 should_activate: true,
                 next_sensitive: false,
+                other_change_cause: false,
+                saw_surrounding_text: false,
             }
         );
 
@@ -393,6 +690,8 @@ mod tests {
                 should_deactivate: true,
                 should_activate: false,
                 next_sensitive: false,
+                other_change_cause: false,
+                saw_surrounding_text: false,
             }
         );
 
@@ -405,6 +704,8 @@ mod tests {
                 should_deactivate: false,
                 should_activate: false,
                 next_sensitive: true,
+                other_change_cause: false,
+                saw_surrounding_text: false,
             }
         );
 
@@ -416,11 +717,14 @@ mod tests {
                 should_deactivate: false,
                 should_activate: false,
                 next_sensitive: false,
+                other_change_cause: false,
+                saw_surrounding_text: false,
             }
         );
 
         // 5. Plain active-state Done (e.g. surrounding_text update while holding BackSpace)
-        // MUST NOT report should_deactivate so RepeatController is never interrupted.
+        // MUST NOT report should_deactivate or other_change_cause.
+        pending.mark_surrounding_text();
         let tr6 = pending.take(true, false);
         assert_eq!(
             tr6,
@@ -428,6 +732,161 @@ mod tests {
                 should_deactivate: false,
                 should_activate: false,
                 next_sensitive: false,
+                other_change_cause: false,
+                saw_surrounding_text: true,
+            }
+        );
+
+        // 6. External cursor move (TextChangeCause::Other) is captured once and cleared after Done.
+        pending.set_text_change_cause(true);
+        let tr7 = pending.take(true, false);
+        assert!(tr7.other_change_cause);
+        let tr8 = pending.take(true, false);
+        assert!(!tr8.other_change_cause);
+    }
+
+    #[test]
+    fn plan_v2_response_splits_identical_preedit_repeat_and_keeps_distinct_atomic() {
+        // 1. Initial ㄱ: sets preedit "ㄱ" in a single commit.
+        let p1 = plan_v2_response(
+            "",
+            false,
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("ㄱ".into()),
+            },
+        );
+        assert_eq!(
+            p1,
+            V2CommitPlan {
+                commit: None,
+                preedit: V2PreeditOp::Set("ㄱ".into()),
+                deferred_preedit: None,
+                cancel_deferred: true,
+                next_last_preedit: "ㄱ".into(),
+                should_commit: true,
+            }
+        );
+
+        // 2. Identical repeat ㄱ + ㄱ: commits "ㄱ" + clears preedit first, defers "ㄱ".
+        let p2 = plan_v2_response(
+            "ㄱ",
+            false,
+            &KeyResponse {
+                handled: true,
+                commit: Some("ㄱ".into()),
+                preedit: Some("ㄱ".into()),
+            },
+        );
+        assert_eq!(
+            p2,
+            V2CommitPlan {
+                commit: Some("ㄱ".into()),
+                preedit: V2PreeditOp::Clear,
+                deferred_preedit: Some("ㄱ".into()),
+                cancel_deferred: true,
+                next_last_preedit: String::new(),
+                should_commit: true,
+            }
+        );
+
+        // 3. Benign KeyRelease while deferred preedit is pending: MUST NOT cancel or emit commit.
+        let p3 = plan_v2_response("", true, &KeyResponse::bypass());
+        assert_eq!(
+            p3,
+            V2CommitPlan {
+                commit: None,
+                preedit: V2PreeditOp::None,
+                deferred_preedit: None,
+                cancel_deferred: false,
+                next_last_preedit: String::new(),
+                should_commit: false,
+            }
+        );
+
+        // 4. Rapid ㅏ before Done flushes deferred "ㄱ": cancels deferred and sets "가".
+        let p4 = plan_v2_response(
+            "",
+            true,
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some("가".into()),
+            },
+        );
+        assert_eq!(
+            p4,
+            V2CommitPlan {
+                commit: None,
+                preedit: V2PreeditOp::Set("가".into()),
+                deferred_preedit: None,
+                cancel_deferred: true,
+                next_last_preedit: "가".into(),
+                should_commit: true,
+            }
+        );
+
+        // 5. Distinct syllable transition ㄱ -> ㄴ: single atomic commit + Set("ㄴ"), no deferral.
+        let p5 = plan_v2_response(
+            "ㄱ",
+            false,
+            &KeyResponse {
+                handled: true,
+                commit: Some("ㄱ".into()),
+                preedit: Some("ㄴ".into()),
+            },
+        );
+        assert_eq!(
+            p5,
+            V2CommitPlan {
+                commit: Some("ㄱ".into()),
+                preedit: V2PreeditOp::Set("ㄴ".into()),
+                deferred_preedit: None,
+                cancel_deferred: true,
+                next_last_preedit: "ㄴ".into(),
+                should_commit: true,
+            }
+        );
+
+        // 6. Space flush (commit "ㄴ", preedit ""): commits "ㄴ" + Clear.
+        let p6 = plan_v2_response(
+            "ㄴ",
+            false,
+            &KeyResponse::flush_and_bypass("ㄴ".into()),
+        );
+        assert_eq!(
+            p6,
+            V2CommitPlan {
+                commit: Some("ㄴ".into()),
+                preedit: V2PreeditOp::Clear,
+                deferred_preedit: None,
+                cancel_deferred: true,
+                next_last_preedit: String::new(),
+                should_commit: true,
+            }
+        );
+
+        // 7. BackSpace clearing last jamo before deferred preedit flushed: cancels deferred,
+        // no bare commit since client preedit is already empty.
+        let p7 = plan_v2_response(
+            "",
+            true,
+            &KeyResponse {
+                handled: true,
+                commit: None,
+                preedit: Some(String::new()),
+            },
+        );
+        assert_eq!(
+            p7,
+            V2CommitPlan {
+                commit: None,
+                preedit: V2PreeditOp::None,
+                deferred_preedit: None,
+                cancel_deferred: true,
+                next_last_preedit: String::new(),
+                should_commit: false,
             }
         );
     }

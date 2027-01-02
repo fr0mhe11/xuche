@@ -4,6 +4,7 @@ use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 const DEFAULT_LOG_PATH: &str = "/tmp/my-ime-wayland.log";
 
@@ -13,6 +14,28 @@ enum LogSink {
 }
 
 static SINK: OnceLock<Mutex<LogSink>> = OnceLock::new();
+static DEBUG_ENABLED: OnceLock<bool> = OnceLock::new();
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Returns `true` when `MY_IME_DEBUG` is enabled (`1`, `true`, `yes`, or `debug`).
+pub fn debug_enabled() -> bool {
+    *DEBUG_ENABLED.get_or_init(|| {
+        env::var("MY_IME_DEBUG")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                v == "1"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+                    || v.eq_ignore_ascii_case("debug")
+            })
+    })
+}
+
+pub fn elapsed_ms() -> u128 {
+    START.get_or_init(Instant::now).elapsed().as_millis()
+}
 
 fn sink() -> &'static Mutex<LogSink> {
     SINK.get_or_init(|| {
@@ -65,4 +88,15 @@ macro_rules! log_error {
     };
 }
 
-pub(crate) use {log_error, log_info, log_warn};
+macro_rules! log_debug {
+    ($($arg:tt)*) => {
+        if $crate::log::debug_enabled() {
+            $crate::log::write_log(
+                "DEBUG",
+                format_args!("+{}ms {}", $crate::log::elapsed_ms(), format_args!($($arg)*)),
+            )
+        }
+    };
+}
+
+pub(crate) use {log_debug, log_error, log_info, log_warn};

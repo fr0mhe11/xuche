@@ -89,6 +89,10 @@ impl RepeatController {
         Self::default()
     }
 
+    pub fn info(&self) -> RepeatInfo {
+        self.info
+    }
+
     /// Updates grab-provided repeat info (`rate <= 0` disables local repeat,
     /// matching `reference/kime` and KWin `wl_keyboard` v10 semantics).
     ///

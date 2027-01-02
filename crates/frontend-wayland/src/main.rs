@@ -340,6 +340,19 @@ impl AppState {
             ActiveBackend::None => {}
         }
     }
+
+    fn poll_deferred_preedit(&mut self, now: Instant) {
+        if let ActiveBackend::V2(ref mut v2) = self.backend {
+            v2.poll_deferred_preedit(now);
+        }
+    }
+
+    fn deferred_preedit_timeout(&self, now: Instant) -> Option<Duration> {
+        match self.backend {
+            ActiveBackend::V2(ref v2) => v2.deferred_preedit_timeout(now),
+            ActiveBackend::V1(_) | ActiveBackend::None => None,
+        }
+    }
 }
 
 impl Dispatch<WlRegistry, ()> for AppState {
@@ -555,8 +568,12 @@ impl Dispatch<WlKeyboard, ()> for AppState {
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                log_info!("v1: RepeatInfo rate={rate}/s delay={delay}ms");
-                if let Some(rel) = state.repeat.set_info(rate, delay) {
+                let prev = state.repeat.info();
+                let rel = state.repeat.set_info(rate, delay);
+                if state.repeat.info() != prev {
+                    log_info!("v1: RepeatInfo rate={rate}/s delay={delay}ms");
+                }
+                if let Some(rel) = rel {
                     state.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
                 }
             }
@@ -590,6 +607,20 @@ impl Dispatch<ZwpInputMethodV2, ()> for AppState {
             zwp_input_method_v2::Event::ContentType { hint, purpose } => {
                 if let ActiveBackend::V2(ref mut v2) = state.backend {
                     v2.on_content_type(hint, purpose);
+                }
+            }
+            zwp_input_method_v2::Event::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                if let ActiveBackend::V2(ref mut v2) = state.backend {
+                    v2.on_surrounding_text(text.len(), cursor, anchor);
+                }
+            }
+            zwp_input_method_v2::Event::TextChangeCause { cause } => {
+                if let ActiveBackend::V2(ref mut v2) = state.backend {
+                    v2.on_text_change_cause(cause);
                 }
             }
             zwp_input_method_v2::Event::Done => {
@@ -651,8 +682,12 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for AppState {
                 }
             }
             zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
-                log_info!("v2: RepeatInfo rate={rate}/s delay={delay}ms");
-                if let Some(rel) = state.repeat.set_info(rate, delay) {
+                let prev = state.repeat.info();
+                let rel = state.repeat.set_info(rate, delay);
+                if state.repeat.info() != prev {
+                    log_info!("v2: RepeatInfo rate={rate}/s delay={delay}ms");
+                }
+                if let Some(rel) = rel {
                     state.forward_bypass_key(rel.time, rel.keycode, KeyState::Released as u32);
                 }
             }
@@ -686,10 +721,17 @@ fn duration_to_timespec(d: Duration) -> Timespec {
     }
 }
 
-/// Runs the synchronous Wayland dispatch + client-side key-repeat poll loop.
+fn min_timeout(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Runs the synchronous Wayland dispatch + client-side key-repeat / deferred-preedit poll loop.
 ///
-/// Uses an infinite `poll` timeout when no repeatable key is held (0% idle CPU)
-/// and wakes up at the exact repeat deadline while a handled key is held.
+/// Uses an infinite `poll` timeout when neither repeat nor deferred preedit is active (0% idle CPU).
 fn run_event_loop(
     conn: &Connection,
     event_queue: &mut EventQueue<AppState>,
@@ -704,7 +746,9 @@ fn run_event_loop(
             break;
         }
 
-        if let Some(tick) = state.repeat.poll_due(Instant::now()) {
+        let now = Instant::now();
+        state.poll_deferred_preedit(now);
+        if let Some(tick) = state.repeat.poll_due(now) {
             state.handle_repeat_tick(tick);
         }
 
@@ -719,10 +763,12 @@ fn run_event_loop(
             continue;
         };
 
-        let timeout = state
-            .repeat
-            .time_until_next(Instant::now())
-            .map(duration_to_timespec);
+        let now = Instant::now();
+        let timeout = min_timeout(
+            state.repeat.time_until_next(now),
+            state.deferred_preedit_timeout(now),
+        )
+        .map(duration_to_timespec);
 
         let conn_fd = read_guard.connection_fd();
         let mut poll_fds = [PollFd::new(&conn_fd, PollFlags::IN)];
@@ -982,5 +1028,25 @@ xkb_keymap {
             })
         );
         assert_eq!(repeat.time_until_next(t0 + Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn min_timeout_picks_earliest_deadline() {
+        assert_eq!(min_timeout(None, None), None);
+        assert_eq!(
+            min_timeout(Some(Duration::from_millis(40)), None),
+            Some(Duration::from_millis(40))
+        );
+        assert_eq!(
+            min_timeout(None, Some(Duration::from_millis(16))),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            min_timeout(
+                Some(Duration::from_millis(40)),
+                Some(Duration::from_millis(16))
+            ),
+            Some(Duration::from_millis(16))
+        );
     }
 }
