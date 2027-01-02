@@ -175,6 +175,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         script_path: Optional[Path] = None,
     ) -> None:
         super().__init__(application=app, title="Xuche Settings")
+        self.set_icon_name(APP_ID)
         self.set_default_size(680, 740)
         self.set_size_request(520, 520)
 
@@ -805,7 +806,7 @@ class SettingsWindow(Adw.ApplicationWindow):
     def _show_about(self) -> None:
         about = Adw.AboutDialog(
             application_name="Xuche Settings",
-            application_icon="preferences-desktop-keyboard",
+            application_icon=APP_ID,
             version=VERSION,
             developer_name="xuche",
             comments="Modular Korean Hangul Input Method for Linux / Wayland / GNOME",
@@ -827,6 +828,7 @@ class XucheSettingsApp(Adw.Application):
             application_id=APP_ID,
             flags=Gio.ApplicationFlags.NON_UNIQUE,
         )
+        Gtk.Window.set_default_icon_name(APP_ID)
         self._config_path = config_path
         self._socket_dir = socket_dir
         self._script_path = script_path
