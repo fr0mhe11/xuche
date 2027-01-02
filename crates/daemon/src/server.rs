@@ -20,7 +20,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::context::ContextManager;
+use crate::context::{Clock, ContextManager, SystemClock};
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -107,6 +107,17 @@ pub fn start_server_with_config_path(
     config: Config,
     config_path: Option<PathBuf>,
 ) -> Result<RunningDaemon, DaemonError> {
+    start_server_with_clock(socket_dir, config, config_path, Arc::new(SystemClock))
+}
+
+/// Same as [`start_server_with_config_path`], injecting a custom monotonic [`Clock`]
+/// for deterministic tests without `std::thread::sleep`.
+pub fn start_server_with_clock(
+    socket_dir: impl Into<PathBuf>,
+    config: Config,
+    config_path: Option<PathBuf>,
+    clock: Arc<dyn Clock>,
+) -> Result<RunningDaemon, DaemonError> {
     let socket_dir = socket_dir.into();
     ensure_socket_dir(&socket_dir)?;
 
@@ -127,7 +138,7 @@ pub fn start_server_with_config_path(
     };
     let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
 
-    let manager = Arc::new(Mutex::new(ContextManager::new(config)));
+    let manager = Arc::new(Mutex::new(ContextManager::with_clock(config, clock)));
     let (event_tx, _) = broadcast::channel::<OutputEvent>(EVENT_BROADCAST_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 

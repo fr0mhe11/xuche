@@ -10,8 +10,8 @@ pub const IBUS_SHIFT_MASK: u32 = 1 << 0;
 pub const IBUS_LOCK_MASK: u32 = 1 << 1;
 pub const IBUS_CONTROL_MASK: u32 = 1 << 2;
 pub const IBUS_MOD1_MASK: u32 = 1 << 3; // Alt
-                                        // `1 << 4` is Mod2 (NumLock) and must never be treated as a shortcut modifier.
-pub const IBUS_MOD3_MASK: u32 = 1 << 5; // Level5 (ISO_Level5_Shift)
+                                        // `1 << 4` is Mod2 (NumLock) and `1 << 5` is Mod3 (often bound to ScrollLock);
+                                        // neither must be blindly treated as a shortcut modifier.
 pub const IBUS_MOD4_MASK: u32 = 1 << 6; // Super on X11/GDK
 pub const IBUS_MOD5_MASK: u32 = 1 << 7; // AltGr (ISO_Level3_Shift)
 pub const IBUS_SUPER_MASK: u32 = 1 << 26;
@@ -111,11 +111,32 @@ pub const fn parse_ibus_state(state: u32) -> (Modifiers, bool) {
     if state & IBUS_MOD5_MASK != 0 {
         mods = mods.union(Modifiers::ALT_GR);
     }
-    if state & IBUS_MOD3_MASK != 0 {
-        mods = mods.union(Modifiers::LEVEL5);
-    }
     let pressed = (state & IBUS_RELEASE_MASK) == 0;
     (mods, pressed)
+}
+
+/// Tracks `ISO_Level5_Shift` (`0xfe11`) press/release state and updates `modifiers`
+/// with `Modifiers::LEVEL5` without blindly mapping raw `Mod3` (`1 << 5`), which
+/// some XKB keymaps bind to `ScrollLock`.
+///
+/// Exact ordering matches `frontends/gtk/common.h` (`xuche_gtk_track_level_modifiers`)
+/// and `frontends/qt/input_context.cpp` (`XucheInputContext::filterEvent`).
+pub fn apply_level5_modifier(
+    level5_held: &mut bool,
+    keyval: u32,
+    pressed: bool,
+    modifiers: &mut Modifiers,
+) {
+    if keyval == protocol::keysym::ISO_LEVEL5_SHIFT {
+        *level5_held = pressed;
+        if pressed {
+            *modifiers |= Modifiers::LEVEL5;
+        } else {
+            modifiers.remove(Modifiers::LEVEL5);
+        }
+    } else if *level5_held {
+        *modifiers |= Modifiers::LEVEL5;
+    }
 }
 
 /// Builds an empty D-Bus `a{sv}` attachments dictionary required by all IBus serializables.
@@ -374,9 +395,10 @@ mod tests {
         assert_eq!(parse_ibus_state(IBUS_MOD1_MASK), (Modifiers::ALT, true));
         assert_eq!(parse_ibus_state(IBUS_SUPER_MASK), (Modifiers::SUPER, true));
         assert_eq!(parse_ibus_state(IBUS_MOD5_MASK), (Modifiers::ALT_GR, true));
-        assert_eq!(parse_ibus_state(IBUS_MOD3_MASK), (Modifiers::LEVEL5, true));
-        // Mod2 (NumLock = 1 << 4) must not map to any shortcut modifier.
+        // Mod2 (NumLock = 1 << 4) and raw Mod3 (1 << 5, often ScrollLock) must not
+        // map to any shortcut modifier.
         assert_eq!(parse_ibus_state(1 << 4), (Modifiers::empty(), true));
+        assert_eq!(parse_ibus_state(1 << 5), (Modifiers::empty(), true));
 
         // Release mask (1 << 30) must yield pressed = false while preserving modifiers.
         assert_eq!(
@@ -393,7 +415,7 @@ mod tests {
                     | IBUS_LOCK_MASK
                     | IBUS_CONTROL_MASK
                     | IBUS_MOD1_MASK
-                    | IBUS_MOD3_MASK
+                    | (1 << 5)
                     | IBUS_MOD5_MASK
                     | IBUS_SUPER_MASK
             ),
@@ -402,12 +424,50 @@ mod tests {
                     | Modifiers::CAPS_LOCK
                     | Modifiers::CTRL
                     | Modifiers::ALT
-                    | Modifiers::LEVEL5
                     | Modifiers::ALT_GR
                     | Modifiers::SUPER,
                 true
             )
         );
+    }
+
+    #[test]
+    fn apply_level5_modifier_tracks_toggle_and_chord_identically_to_gtk_qt() {
+        let mut held = false;
+
+        // 1. ISO_Level5_Shift Press sets held=true and LEVEL5 (for both self-toggle and chord).
+        let (mut mods, pressed) = parse_ibus_state(1 << 5);
+        apply_level5_modifier(
+            &mut held,
+            protocol::keysym::ISO_LEVEL5_SHIFT,
+            pressed,
+            &mut mods,
+        );
+        assert!(held);
+        assert_eq!(mods, Modifiers::LEVEL5);
+
+        // 2. Chord: regular key while ISO_Level5_Shift is held receives LEVEL5.
+        let (mut chord_mods, chord_pressed) = parse_ibus_state(1 << 5);
+        apply_level5_modifier(&mut held, b'k' as u32, chord_pressed, &mut chord_mods);
+        assert!(held);
+        assert_eq!(chord_mods, Modifiers::LEVEL5);
+
+        // 3. ISO_Level5_Shift Release clears held=false and removes LEVEL5.
+        let (mut rel_mods, rel_pressed) = parse_ibus_state(IBUS_RELEASE_MASK);
+        apply_level5_modifier(
+            &mut held,
+            protocol::keysym::ISO_LEVEL5_SHIFT,
+            rel_pressed,
+            &mut rel_mods,
+        );
+        assert!(!held);
+        assert_eq!(rel_mods, Modifiers::empty());
+
+        // 4. Subsequent regular key with raw Mod3 (ScrollLock) active has no LEVEL5.
+        let (mut next_mods, next_pressed) = parse_ibus_state(1 << 5);
+        apply_level5_modifier(&mut held, b'r' as u32, next_pressed, &mut next_mods);
+        assert!(!held);
+        assert_eq!(next_mods, Modifiers::empty());
     }
 
     #[test]

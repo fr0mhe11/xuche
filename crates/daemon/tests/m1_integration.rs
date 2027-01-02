@@ -9,15 +9,41 @@ use std::fs;
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use client_sdk::{InputClient, OutputSubscriber};
 use config::{Config, ModeScope};
-use daemon::start_server;
+use daemon::{start_server, start_server_with_clock, Clock};
 use protocol::paths::{events_socket_path, input_socket_path};
 use protocol::{keysym, InputMode, KeyResponse, Modifiers, OutputEvent, ProtocolKind};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct ManualClock {
+    base: Instant,
+    offset_ms: AtomicU64,
+}
+
+impl ManualClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            offset_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn advance_ms(&self, delta_ms: u64) {
+        self.offset_ms.fetch_add(delta_ms, Ordering::Relaxed);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        self.base + Duration::from_millis(self.offset_ms.load(Ordering::Relaxed))
+    }
+}
 
 struct TempSocketDir {
     path: PathBuf,
@@ -100,7 +126,9 @@ async fn multi_context_isolation_focus_out_and_global_mode() {
         mode_scope: ModeScope::Global,
         ..Config::default()
     };
-    let running = start_server(dir.path(), cfg).expect("start daemon");
+    let clock = ManualClock::new();
+    let running =
+        start_server_with_clock(dir.path(), cfg, None, clock.clone()).expect("start daemon");
     let socket_dir = dir.path().to_path_buf();
 
     tokio::task::spawn_blocking(move || {
@@ -133,6 +161,9 @@ async fn multi_context_isolation_focus_out_and_global_mode() {
         let r = press_key(&mut c2, b's' as u32, Modifiers::empty());
         assert_eq!(r.preedit.as_deref(), Some("간"));
         assert_eq!(c2.focus_out(), KeyResponse::flush_and_bypass("간".into()));
+
+        // Advance past cross-context duplicate guard before Client 2 intentionally toggles.
+        clock.advance_ms(50);
 
         // Client 2 toggles Global mode back to Latin -> Client 1 also becomes Latin.
         assert_eq!(
@@ -489,7 +520,9 @@ async fn global_mode_sync_broadcasts_preedit_clear_and_preserves_commit() {
         mode_scope: ModeScope::Global,
         ..Config::default()
     };
-    let running = start_server(dir.path(), cfg).expect("start daemon");
+    let clock = ManualClock::new();
+    let running =
+        start_server_with_clock(dir.path(), cfg, None, clock.clone()).expect("start daemon");
     let socket_dir = dir.path().to_path_buf();
 
     tokio::task::spawn_blocking(move || {
@@ -507,6 +540,9 @@ async fn global_mode_sync_broadcasts_preedit_clear_and_preserves_commit() {
         );
         let (_, p1) = type_hangul(&mut c1, "gks");
         assert_eq!(p1, "한");
+
+        // Advance past cross-context duplicate guard before c2 intentionally toggles.
+        clock.advance_ms(50);
 
         // c2 toggles Global mode back to Latin without c1 losing focus first.
         assert_eq!(
@@ -547,6 +583,171 @@ async fn global_mode_sync_broadcasts_preedit_clear_and_preserves_commit() {
     })
     .await
     .expect("global sync test");
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_context_duplicate_toggle_suppressed_e2e_global() {
+    let dir = TempSocketDir::new("m1-dup-global");
+    let cfg = Config {
+        mode_scope: ModeScope::Global,
+        initial_mode: InputMode::Latin,
+        toggle_modifier_on_release: false,
+        ..Config::default()
+    };
+    let clock = ManualClock::new();
+    let running =
+        start_server_with_clock(dir.path(), cfg, None, clock.clone()).expect("start daemon");
+    let socket_dir = dir.path().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mut sub = OutputSubscriber::connect_in_dir(&socket_dir).expect("connect subscriber");
+        let mut wl = InputClient::with_socket_dir(&socket_dir, ProtocolKind::Wayland);
+        let mut ibus = InputClient::with_socket_dir(&socket_dir, ProtocolKind::Ibus);
+        wl.connect().expect("connect wl");
+        ibus.connect().expect("connect ibus");
+        wait_subscriber_ready(&mut wl, &mut sub);
+
+        // Wayland context sends Alt_R Press (evdev keycode 100) -> Latin -> Hangul.
+        assert_eq!(
+            wl.key_event(100, keysym::ALT_R, Modifiers::ALT, true),
+            KeyResponse::handled()
+        );
+
+        // +5ms: IBus context forwards duplicate Alt_R Press with X11 keycode 108 -> suppressed!
+        clock.advance_ms(5);
+        assert_eq!(
+            ibus.key_event(108, keysym::ALT_R, Modifiers::ALT, true),
+            KeyResponse::handled()
+        );
+
+        // Typing 'r' on ibus context must compose "ㄱ" (still Hangul, NOT bounced back to Latin).
+        let r_resp = ibus.key_event(19, b'r' as u32, Modifiers::empty(), true);
+        assert_eq!(r_resp.preedit.as_deref(), Some("ㄱ"));
+
+        // Verify events.sock saw exactly one ModeChanged(Hangul) and no Latin bounce before "ㄱ".
+        let mut mode_events = Vec::new();
+        for _ in 0..8 {
+            match sub.next_event().expect("read event") {
+                Some(OutputEvent::ModeChanged { mode }) => mode_events.push(mode),
+                Some(OutputEvent::PreeditChanged { text }) if text == "ㄱ" => break,
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert_eq!(mode_events, vec![InputMode::Hangul]);
+
+        // After physical Release + >30ms, ibus context can intentionally toggle back to Latin.
+        assert_eq!(
+            ibus.key_event(108, keysym::ALT_R, Modifiers::empty(), false),
+            KeyResponse::bypass()
+        );
+        clock.advance_ms(31);
+        assert_eq!(
+            ibus.key_event(108, keysym::ALT_R, Modifiers::ALT, true),
+            KeyResponse::flush_and_handle("ㄱ".into())
+        );
+        assert_eq!(
+            wl.key_event(19, b'r' as u32, Modifiers::empty(), true),
+            KeyResponse::bypass()
+        );
+    })
+    .await
+    .expect("e2e global dup test");
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_context_duplicate_release_toggle_suppressed_e2e_per_context() {
+    let dir = TempSocketDir::new("m1-dup-perctx");
+    let cfg = Config {
+        mode_scope: ModeScope::PerContext,
+        initial_mode: InputMode::Latin,
+        toggle_modifier_on_release: true,
+        ..Config::default()
+    };
+    let clock = ManualClock::new();
+    let running =
+        start_server_with_clock(dir.path(), cfg, None, clock.clone()).expect("start daemon");
+    let socket_dir = dir.path().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mut sub = OutputSubscriber::connect_in_dir(&socket_dir).expect("connect subscriber");
+        let mut wl = InputClient::with_socket_dir(&socket_dir, ProtocolKind::Wayland);
+        let mut xim = InputClient::with_socket_dir(&socket_dir, ProtocolKind::Xim);
+        wl.connect().expect("connect wl");
+        xim.connect().expect("connect xim");
+        wait_subscriber_ready(&mut wl, &mut sub);
+
+        // Put xim in Hangul while wl stays Latin (out-of-phase PerContext).
+        assert_eq!(
+            xim.key_event(100, keysym::ALT_R, Modifiers::ALT, true),
+            KeyResponse::bypass()
+        );
+        assert_eq!(
+            xim.key_event(100, keysym::ALT_R, Modifiers::empty(), false),
+            KeyResponse::bypass()
+        );
+        // Drain ModeChanged(Hangul) from xim setup.
+        assert_eq!(
+            sub.next_event().expect("read xim toggle"),
+            Some(OutputEvent::ModeChanged {
+                mode: InputMode::Hangul
+            })
+        );
+        clock.advance_ms(100);
+
+        // Forwarded Alt_R Press hits wl (Latin) then xim (Hangul) 1ms later.
+        assert_eq!(
+            wl.key_event(100, keysym::ALT_R, Modifiers::ALT, true),
+            KeyResponse::bypass()
+        );
+        clock.advance_ms(1);
+        assert_eq!(
+            xim.key_event(100, keysym::ALT_R, Modifiers::ALT, true),
+            KeyResponse::bypass()
+        );
+
+        // Forwarded Alt_R Release: wl toggles Latin -> Hangul, then xim arrives +2ms later.
+        clock.advance_ms(80);
+        assert_eq!(
+            wl.key_event(100, keysym::ALT_R, Modifiers::empty(), false),
+            KeyResponse::bypass()
+        );
+        clock.advance_ms(2);
+        assert_eq!(
+            xim.key_event(100, keysym::ALT_R, Modifiers::empty(), false),
+            KeyResponse::bypass()
+        );
+
+        // Emit a sentinel PreeditChanged("ㄱ") from wl (now Hangul) and confirm no Latin bounce
+        // occurred after wl's Release toggle.
+        let r_wl = wl.key_event(19, b'r' as u32, Modifiers::empty(), true);
+        assert_eq!(r_wl.preedit.as_deref(), Some("ㄱ"));
+
+        let mut events = Vec::new();
+        for _ in 0..12 {
+            match sub.next_event().expect("read event") {
+                Some(OutputEvent::PreeditChanged { text }) if text == "ㄱ" => break,
+                Some(ev) => events.push(ev),
+                None => break,
+            }
+        }
+        // Expect final ModeChanged before PreeditChanged("ㄱ") to be Hangul (no trailing Latin flip).
+        let last_mode = events.iter().rev().find_map(|ev| match ev {
+            OutputEvent::ModeChanged { mode } => Some(*mode),
+            _ => None,
+        });
+        assert_eq!(last_mode, Some(InputMode::Hangul));
+
+        // Verify xim was NOT flipped to Latin: typing 'r' on xim still composes "ㄱ".
+        let r_xim = xim.key_event(19, b'r' as u32, Modifiers::empty(), true);
+        assert_eq!(r_xim.preedit.as_deref(), Some("ㄱ"));
+    })
+    .await
+    .expect("e2e per-context dup test");
 
     running.shutdown().await;
 }

@@ -11,9 +11,9 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, ObjectServer};
 
 use crate::ibus_types::{
-    build_ibus_text, encode_post_process_events, is_sensitive_purpose, parse_ibus_state,
-    plan_fail_open_clear, plan_flush_signals, plan_signals, ContextSignal, IBUS_PREEDIT_CLEAR,
-    IBUS_PREEDIT_COMMIT,
+    apply_level5_modifier, build_ibus_text, encode_post_process_events, is_sensitive_purpose,
+    parse_ibus_state, plan_fail_open_clear, plan_flush_signals, plan_signals, ContextSignal,
+    IBUS_PREEDIT_CLEAR, IBUS_PREEDIT_COMMIT,
 };
 use crate::log::{log_debug, log_info, log_warn};
 
@@ -31,6 +31,8 @@ pub struct SharedContextState {
     effective_post_process: Arc<AtomicBool>,
     /// Tracks `IBusInputPurpose` from `SetContentType`/`ContentType` to bypass PASSWORD(8)/PIN(9).
     content_purpose: Arc<AtomicU32>,
+    /// Tracks `ISO_Level5_Shift` (`0xfe11`) hold state without blindly mapping raw `Mod3`.
+    level5_held: Arc<AtomicBool>,
     /// Tracks the currently displayed preedit text (`None` when hidden).
     last_preedit: Arc<AsyncMutex<Option<String>>>,
     /// Queued `PostProcessKeyEvent` (`a(yv)`) entries populated during synchronous
@@ -50,6 +52,7 @@ impl SharedContextState {
             client_commit_preedit: Arc::new(AtomicBool::new(false)),
             effective_post_process: Arc::new(AtomicBool::new(false)),
             content_purpose: Arc::new(AtomicU32::new(0)),
+            level5_held: Arc::new(AtomicBool::new(false)),
             last_preedit: Arc::new(AsyncMutex::new(None)),
             post_process_events: Arc::new(AsyncMutex::new(Vec::new())),
         }
@@ -68,6 +71,7 @@ impl SharedContextState {
         // persistent per-context property (GTK3 `im-ibus.so` writes it once per widget
         // and does not resend on subsequent FocusIn).
         let mut guard = self.client.lock().await;
+        self.level5_held.store(false, Ordering::Relaxed);
         match guard.take() {
             Some(mut client) => {
                 let (client, resp) = tokio::task::spawn_blocking(move || {
@@ -86,6 +90,7 @@ impl SharedContextState {
     async fn destroy_context(&self, object_server: &ObjectServer) {
         let removed_client = {
             let mut guard = self.client.lock().await;
+            self.level5_held.store(false, Ordering::Relaxed);
             guard.take()
         };
         if let Some(client) = removed_client {
@@ -220,6 +225,7 @@ impl InputContext {
         let prev = self.state.content_purpose.swap(purpose, Ordering::Relaxed);
         if !is_sensitive_purpose(prev) && is_sensitive_purpose(purpose) {
             let mut guard = self.state.client.lock().await;
+            self.state.level5_held.store(false, Ordering::Relaxed);
             let resp = match guard.take() {
                 Some(mut client) => {
                     let (client, resp) = tokio::task::spawn_blocking(move || {
@@ -252,6 +258,7 @@ impl InputContext {
     ) -> zbus::fdo::Result<bool> {
         // Password (8) and PIN (9) fields MUST always bypass IME processing immediately.
         if self.state.is_sensitive() {
+            self.state.level5_held.store(false, Ordering::Relaxed);
             self.state.clear_post_process_events().await;
             let purpose = self.state.content_purpose.load(Ordering::Relaxed);
             log_debug!(
@@ -261,11 +268,14 @@ impl InputContext {
             return Ok(false);
         }
 
-        let (modifiers, pressed) = parse_ibus_state(state);
+        let (mut modifiers, pressed) = parse_ibus_state(state);
 
-        // Hold the async lock across the IPC roundtrip + signal emission so
-        // concurrent async key events from GTK3 never reorder signals.
+        // Hold the async lock across Level5 tracking + IPC roundtrip + signal emission so
+        // concurrent async key events from GTK3 never reorder state or signals.
         let mut guard = self.state.client.lock().await;
+        let mut held = self.state.level5_held.load(Ordering::Relaxed);
+        apply_level5_modifier(&mut held, keyval, pressed, &mut modifiers);
+        self.state.level5_held.store(held, Ordering::Relaxed);
         let (resp, daemon_disconnected) = match guard.take() {
             Some(mut client) => {
                 let (client, resp, disconnected) = tokio::task::spawn_blocking(move || {
@@ -305,6 +315,7 @@ impl InputContext {
     async fn focus_in(&self) {
         log_debug!("{} FocusIn", self.state.path);
         let mut guard = self.state.client.lock().await;
+        self.state.level5_held.store(false, Ordering::Relaxed);
         if let Some(mut client) = guard.take() {
             if let Ok(c) = tokio::task::spawn_blocking(move || {
                 client.focus_in();
@@ -333,6 +344,7 @@ impl InputContext {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
         let mut guard = self.state.client.lock().await;
+        self.state.level5_held.store(false, Ordering::Relaxed);
         let resp = match guard.take() {
             Some(mut client) => {
                 let (client, resp) = tokio::task::spawn_blocking(move || {
@@ -588,5 +600,26 @@ mod tests {
                 .expect("encode stale entry");
         ctx.set_effective_post_process_key_event((false,)).await;
         assert!(ctx.post_process_key_event().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn focus_in_and_focus_out_clear_level5_held_state() {
+        let path = OwnedObjectPath::try_from("/org/freedesktop/IBus/InputContext_3")
+            .expect("valid object path");
+        let isolated_dir = PathBuf::from(format!(
+            "/tmp/xuche-ibus-level5-nonexistent-{}",
+            std::process::id()
+        ));
+        let client = InputClient::with_socket_dir(isolated_dir, ProtocolKind::Ibus);
+        let state = SharedContextState::with_client(path, client);
+        let ctx = InputContext::new(state.clone());
+
+        state.level5_held.store(true, Ordering::Relaxed);
+        ctx.focus_in().await;
+        assert!(!state.level5_held.load(Ordering::Relaxed));
+
+        state.level5_held.store(true, Ordering::Relaxed);
+        let _ = state.focus_out_client().await;
+        assert!(!state.level5_held.load(Ordering::Relaxed));
     }
 }

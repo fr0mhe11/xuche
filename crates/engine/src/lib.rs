@@ -117,6 +117,72 @@ impl HangulEngine {
         self.flush()
     }
 
+    /// Clears transient toggle-key hold/release tracking without modifying `mode`
+    /// or active preedit (called on `FocusIn` to guard against missed `FocusOut` + `KeyRelease`).
+    pub fn clear_transient_key_state(&mut self) {
+        self.pending_release_toggle = None;
+        self.held_toggle_key = None;
+    }
+
+    /// Returns `true` if calling `process_key` with these arguments would toggle `InputMode`.
+    pub fn would_toggle(
+        &self,
+        keycode: u32,
+        incoming_keysym: u32,
+        modifiers: Modifiers,
+        pressed: bool,
+    ) -> bool {
+        if !pressed {
+            return self.config.toggle_modifier_on_release
+                && self.pending_release_toggle == Some(incoming_keysym);
+        }
+        if let Some(held) = self.held_toggle_key {
+            if matches_held_key(held, keycode, incoming_keysym) {
+                return false;
+            }
+        }
+        if self.config.toggle_modifier_on_release {
+            if self.pending_release_toggle == Some(incoming_keysym) {
+                return false;
+            }
+            if keysym::is_modifier(incoming_keysym)
+                && self.config.is_toggle_key(incoming_keysym, modifiers)
+            {
+                return false;
+            }
+        }
+        self.config.is_toggle_key(incoming_keysym, modifiers)
+    }
+
+    /// Suppresses a duplicate cross-context toggle without flipping `InputMode` or
+    /// flushing this context's preedit:
+    /// - `pressed == true`: arms `held_toggle_key` (preventing delayed OS auto-repeat
+    ///   toggles) and returns `KeyResponse::handled()` (preventing `Shift+Space` from
+    ///   leaking a literal space into the application).
+    /// - `pressed == false`: disarms `pending_release_toggle` and returns
+    ///   `KeyResponse::bypass()` to preserve Wayland/X11 Press/Release symmetry.
+    pub fn suppress_duplicate_toggle(
+        &mut self,
+        keycode: u32,
+        incoming_keysym: u32,
+        pressed: bool,
+    ) -> KeyResponse {
+        if pressed {
+            self.pending_release_toggle = None;
+            self.held_toggle_key = Some((keycode, incoming_keysym));
+            KeyResponse::handled()
+        } else {
+            self.pending_release_toggle = None;
+            if self
+                .held_toggle_key
+                .is_some_and(|held| matches_held_key(held, keycode, incoming_keysym))
+            {
+                self.held_toggle_key = None;
+            }
+            KeyResponse::bypass()
+        }
+    }
+
     /// Processes a single key event according to `ARCHITECTURE.md` Section 4.
     pub fn process_key(
         &mut self,
@@ -1869,5 +1935,113 @@ toggle_modifier_on_release = true
             KeyResponse::flush_and_bypass("ㄱ".into())
         );
         assert_eq!(eng.mode(), InputMode::Latin);
+    }
+
+    #[test]
+    fn would_toggle_and_suppress_duplicate_toggle_press_and_release() {
+        // 1. Press toggle (Shift+Space): would_toggle is true, suppress arms held_toggle_key
+        //    and returns handled() so Space never leaks and OS auto-repeat stays suppressed.
+        let mut eng = HangulEngine::with_mode(Config::default(), InputMode::Latin);
+        assert!(eng.would_toggle(57, keysym::SPACE, Modifiers::SHIFT, true));
+        assert_eq!(
+            eng.suppress_duplicate_toggle(57, keysym::SPACE, true),
+            KeyResponse::handled()
+        );
+        assert_eq!(eng.mode(), InputMode::Latin);
+        assert!(!eng.would_toggle(57, keysym::SPACE, Modifiers::SHIFT, true));
+        assert_eq!(
+            eng.process_key(57, keysym::SPACE, Modifiers::SHIFT, true),
+            KeyResponse::handled()
+        );
+        assert_eq!(eng.mode(), InputMode::Latin);
+
+        // Physical Release disarms held_toggle_key so the next Shift+Space toggles normally.
+        assert_eq!(
+            eng.process_key(57, keysym::SPACE, Modifiers::SHIFT, false),
+            KeyResponse::bypass()
+        );
+        assert!(eng.would_toggle(57, keysym::SPACE, Modifiers::SHIFT, true));
+        assert_eq!(
+            eng.process_key(57, keysym::SPACE, Modifiers::SHIFT, true),
+            KeyResponse::handled()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+
+        // 2. Release toggle (toggle_modifier_on_release = true): arm on Press, suppress on Release
+        //    preserves mode and active preedit while returning bypass() for Press/Release symmetry.
+        let cfg = Config {
+            toggle_modifier_on_release: true,
+            ..Config::default()
+        };
+        let mut rel_eng = HangulEngine::with_mode(cfg, InputMode::Hangul);
+        type_ascii(&mut rel_eng, "rk"); // 가
+        assert!(!rel_eng.would_toggle(100, keysym::ALT_R, Modifiers::ALT, true));
+        assert_eq!(
+            rel_eng.process_key(100, keysym::ALT_R, Modifiers::ALT, true),
+            KeyResponse::bypass()
+        );
+        assert!(rel_eng.would_toggle(100, keysym::ALT_R, Modifiers::empty(), false));
+        assert_eq!(
+            rel_eng.suppress_duplicate_toggle(100, keysym::ALT_R, false),
+            KeyResponse::bypass()
+        );
+        assert_eq!(rel_eng.mode(), InputMode::Hangul);
+        assert_eq!(rel_eng.preedit(), "가");
+        assert!(!rel_eng.would_toggle(100, keysym::ALT_R, Modifiers::empty(), false));
+    }
+
+    #[test]
+    fn suppress_duplicate_toggle_clears_held_state_on_reset_flush_and_focus_in_without_release() {
+        // Case A: reset() without KeyRelease clears held_toggle_key.
+        let mut eng = HangulEngine::with_mode(Config::default(), InputMode::Latin);
+        assert_eq!(
+            eng.suppress_duplicate_toggle(122, keysym::HANGUL, true),
+            KeyResponse::handled()
+        );
+        assert!(!eng.would_toggle(122, keysym::HANGUL, Modifiers::empty(), true));
+        let _ = eng.reset();
+        assert!(eng.would_toggle(122, keysym::HANGUL, Modifiers::empty(), true));
+        assert_eq!(
+            eng.process_key(122, keysym::HANGUL, Modifiers::empty(), true),
+            KeyResponse::handled()
+        );
+        assert_eq!(eng.mode(), InputMode::Hangul);
+
+        // Case B: flush() (FocusOut) without KeyRelease clears held_toggle_key.
+        let mut eng_b = HangulEngine::with_mode(Config::default(), InputMode::Latin);
+        assert_eq!(
+            eng_b.suppress_duplicate_toggle(57, keysym::SPACE, true),
+            KeyResponse::handled()
+        );
+        let _ = eng_b.flush();
+        assert!(eng_b.would_toggle(57, keysym::SPACE, Modifiers::SHIFT, true));
+        assert_eq!(
+            eng_b.process_key(57, keysym::SPACE, Modifiers::SHIFT, true),
+            KeyResponse::handled()
+        );
+        assert_eq!(eng_b.mode(), InputMode::Hangul);
+
+        // Case C: clear_transient_key_state() (FocusIn after missed FocusOut + KeyRelease)
+        // clears both held_toggle_key and pending_release_toggle without disturbing preedit/mode.
+        let cfg = Config {
+            toggle_modifier_on_release: true,
+            ..Config::default()
+        };
+        let mut eng_c = HangulEngine::with_mode(cfg, InputMode::Hangul);
+        type_ascii(&mut eng_c, "rk"); // 가
+        assert_eq!(
+            eng_c.suppress_duplicate_toggle(122, keysym::HANGUL, true),
+            KeyResponse::handled()
+        );
+        assert_eq!(
+            eng_c.process_key(100, keysym::ALT_R, Modifiers::ALT, true),
+            KeyResponse::bypass()
+        );
+        assert!(eng_c.would_toggle(100, keysym::ALT_R, Modifiers::empty(), false));
+        eng_c.clear_transient_key_state();
+        assert_eq!(eng_c.mode(), InputMode::Hangul);
+        assert_eq!(eng_c.preedit(), "가");
+        assert!(!eng_c.would_toggle(100, keysym::ALT_R, Modifiers::empty(), false));
+        assert!(eng_c.would_toggle(122, keysym::HANGUL, Modifiers::empty(), true));
     }
 }

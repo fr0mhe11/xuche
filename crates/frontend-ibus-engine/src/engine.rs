@@ -17,9 +17,9 @@ use zbus::{interface, Connection, Message, ObjectServer};
 
 use crate::bus::WriteBatcher;
 use crate::ibus_types::{
-    build_ibus_text, is_sensitive_purpose, parse_ibus_state, plan_engine_actions,
-    plan_fail_open_clear, plan_silent_reset_actions, ConsumedRepeatTracker, EngineAction,
-    PlannedActions, IBUS_ENGINE_PREEDIT_COMMIT, IBUS_FORWARD_MASK, IBUS_RELEASE_MASK,
+    apply_level5_modifier, build_ibus_text, is_sensitive_purpose, parse_ibus_state,
+    plan_engine_actions, plan_fail_open_clear, plan_silent_reset_actions, ConsumedRepeatTracker,
+    EngineAction, PlannedActions, IBUS_ENGINE_PREEDIT_COMMIT, IBUS_FORWARD_MASK, IBUS_RELEASE_MASK,
 };
 use crate::log::{is_debug_enabled, log_debug, log_info, log_warn};
 
@@ -42,6 +42,7 @@ struct EngineInner {
     client: Option<InputClient>,
     last_preedit: Option<String>,
     consumed_repeat: ConsumedRepeatTracker,
+    level5_held: bool,
     deferred_preedit: Option<DeferredPreedit>,
     deferred_gen: u64,
     last_cursor_rect: Option<(i32, i32, i32, i32)>,
@@ -85,6 +86,7 @@ impl SharedEngineState {
                 client: Some(client),
                 last_preedit: None,
                 consumed_repeat: ConsumedRepeatTracker::default(),
+                level5_held: false,
                 deferred_preedit: None,
                 deferred_gen: 0,
                 last_cursor_rect: None,
@@ -144,6 +146,7 @@ impl SharedEngineState {
             let mut inner = self.inner.lock().await;
             inner.last_preedit = None;
             inner.consumed_repeat.reset();
+            inner.level5_held = false;
             inner.deferred_preedit = None;
             inner.deferred_gen = inner.deferred_gen.wrapping_add(1);
             inner.last_cursor_rect = None;
@@ -363,6 +366,7 @@ impl IBusEngine {
     ) -> zbus::fdo::Result<()> {
         let mut inner = self.state.inner.lock().await;
         inner.consumed_repeat.reset();
+        inner.level5_held = false;
         inner.last_cursor_rect = None;
         let resp = inner
             .client
@@ -416,7 +420,9 @@ impl IBusEngine {
         // Password (8) and PIN (9) fields MUST always bypass IME processing immediately.
         let purpose = self.state.content_purpose.load(Ordering::Relaxed);
         if is_sensitive_purpose(purpose) {
-            self.state.inner.lock().await.consumed_repeat.reset();
+            let mut inner = self.state.inner.lock().await;
+            inner.consumed_repeat.reset();
+            inner.level5_held = false;
             log_debug!(
                 "{} ProcessKeyEvent: bypassed (sensitive purpose={purpose})",
                 self.state.path
@@ -425,12 +431,13 @@ impl IBusEngine {
         }
 
         let started_at = is_debug_enabled().then(Instant::now);
-        let (modifiers, pressed) = parse_ibus_state(state);
+        let (mut modifiers, pressed) = parse_ibus_state(state);
 
-        // Hold single engine lock across IPC + signal emission to guarantee FIFO signal order.
+        // Hold single engine lock across Level5 tracking + IPC + signal emission to guarantee FIFO order.
         // Calling `InputClient` directly on `current_thread` avoids `spawn_blocking` OS
         // thread-pool wakeups (~100us-3.7ms jitter) while keeping its 50ms Fail-Open timeout.
         let mut inner = self.state.inner.lock().await;
+        apply_level5_modifier(&mut inner.level5_held, keyval, pressed, &mut modifiers);
         let (resp, daemon_disconnected) = match inner.client.as_mut() {
             Some(client) => {
                 let resp = client.key_event(keycode, keyval, modifiers, pressed);
@@ -488,6 +495,7 @@ impl IBusEngine {
     async fn focus_in(&self) {
         log_debug!("{} FocusIn", self.state.path);
         let mut inner = self.state.inner.lock().await;
+        inner.level5_held = false;
         if let Some(client) = inner.client.as_mut() {
             client.focus_in();
         }
@@ -503,6 +511,7 @@ impl IBusEngine {
 
         let mut inner = self.state.inner.lock().await;
         inner.consumed_repeat.reset();
+        inner.level5_held = false;
         inner.last_cursor_rect = None;
         let resp = inner
             .client
@@ -523,6 +532,7 @@ impl IBusEngine {
 
     #[zbus(name = "Enable")]
     async fn enable(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        self.state.inner.lock().await.level5_held = false;
         log_info!("enabled IBus Engine {}", self.state.path);
         // Notify ibus-daemon / client on engine activation so SetSurroundingText
         // starts flowing immediately even when switching engines mid-focus.
@@ -1290,6 +1300,149 @@ mod tests {
             assert!(h.take_signals().is_empty());
 
             h.shutdown().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ibus_dbus_e2e_mod3_scrolllock_and_level5_toggle_chord_and_lifecycle_reset() {
+            use crate::ibus_types::IBUS_SHIFT_MASK;
+
+            // 1. Raw Mod3 (1 << 5, e.g. ScrollLock) must NOT block Hangul or Shift+Space,
+            //    while explicit ISO_Level5_Shift + key flushes & bypasses and resets on lifecycle.
+            let cfg_release = Config::from_toml_str(
+                r#"
+initial_mode = "hangul"
+toggle_keys = ["Hangul", "Shift+Space", "ISO_Level5_Shift"]
+toggle_modifier_on_release = true
+"#,
+            )
+            .expect("parse Level5 release-toggle config");
+            let mut h = DbusHarness::start("level5-mod3-rel", cfg_release).await;
+            h.call_void("FocusIn").await;
+
+            // Raw Mod3 (ScrollLock = 1 << 5) active: Hangul still composes and Shift+Space still toggles.
+            assert!(h.process_key(b'r' as u32, KEY_R, 1 << 5).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![CapturedSignal::UpdatePreeditText {
+                    text: "ㄱ".into(),
+                    cursor_pos: 1,
+                    visible: true,
+                    mode: IBUS_ENGINE_PREEDIT_COMMIT,
+                }]
+            );
+            assert!(
+                h.process_key(
+                    protocol::keysym::SPACE,
+                    KEY_SPACE,
+                    IBUS_SHIFT_MASK | (1 << 5)
+                )
+                .await
+            );
+            let _ = h.take_signals();
+            // Now in Latin mode (r bypasses), toggle back to Hangul via Shift+Space with Mod3 still set.
+            assert!(!h.process_key(b'r' as u32, KEY_R, 1 << 5).await);
+            assert!(
+                h.process_key(
+                    protocol::keysym::SPACE,
+                    KEY_SPACE,
+                    IBUS_SHIFT_MASK | (1 << 5)
+                )
+                .await
+            );
+            let _ = h.take_signals();
+
+            // 2. ISO_Level5_Shift + regular key chord flushes "ㄱ" and bypasses.
+            assert!(h.process_key(b'r' as u32, KEY_R, 0).await);
+            let _ = h.take_signals();
+            assert!(
+                !h.process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, 1 << 5)
+                    .await
+            );
+            assert!(!h.process_key(0x2192, KEY_K, 1 << 5).await);
+            assert_eq!(
+                h.take_signals(),
+                vec![
+                    CapturedSignal::CommitText("ㄱ".into()),
+                    CapturedSignal::UpdatePreeditText {
+                        text: String::new(),
+                        cursor_pos: 0,
+                        visible: false,
+                        mode: IBUS_ENGINE_PREEDIT_CLEAR,
+                    },
+                ]
+            );
+            assert!(
+                !h.process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, IBUS_RELEASE_MASK)
+                    .await
+            );
+            // Still in Hangul (chord cancelled pending release toggle) and level5_held is cleared.
+            assert!(h.process_key(b'r' as u32, KEY_R, 0).await);
+            let _ = h.take_signals();
+
+            // 3. Solo ISO_Level5_Shift press + release toggles Hangul -> Latin -> Hangul.
+            assert!(
+                !h.process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, 1 << 5)
+                    .await
+            );
+            assert!(
+                !h.process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, IBUS_RELEASE_MASK)
+                    .await
+            );
+            let _ = h.take_signals();
+            assert!(!h.process_key(b'r' as u32, KEY_R, 0).await);
+            assert!(
+                !h.process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, 1 << 5)
+                    .await
+            );
+            assert!(
+                !h.process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, IBUS_RELEASE_MASK)
+                    .await
+            );
+            assert!(h.process_key(b'r' as u32, KEY_R, 0).await);
+            let _ = h.take_signals();
+
+            // 4. Missed ISO_Level5_Shift Release is cleared by FocusOut, Reset, Disable, and FocusIn.
+            for lifecycle_method in ["FocusOut", "Reset", "Disable", "FocusIn"] {
+                assert!(
+                    !h.process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, 1 << 5)
+                        .await
+                );
+                h.call_void(lifecycle_method).await;
+                let _ = h.take_signals();
+                assert!(
+                    h.process_key(b'r' as u32, KEY_R, 0).await,
+                    "level5_held should be cleared by {lifecycle_method}"
+                );
+                let _ = h.take_signals();
+            }
+
+            h.shutdown().await;
+
+            // 5. ISO_Level5_Shift as immediate Press toggle (toggle_modifier_on_release = false).
+            let cfg_press = Config::from_toml_str(
+                r#"
+initial_mode = "latin"
+toggle_keys = ["ISO_Level5_Shift"]
+toggle_modifier_on_release = false
+"#,
+            )
+            .expect("parse Level5 press-toggle config");
+            let h_press = DbusHarness::start("level5-mod3-press", cfg_press).await;
+            h_press.call_void("FocusIn").await;
+
+            assert!(
+                h_press
+                    .process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, 1 << 5)
+                    .await
+            );
+            assert!(
+                !h_press
+                    .process_key(protocol::keysym::ISO_LEVEL5_SHIFT, 92, IBUS_RELEASE_MASK)
+                    .await
+            );
+            assert!(h_press.process_key(b'r' as u32, KEY_R, 0).await);
+
+            h_press.shutdown().await;
         }
     }
 }
