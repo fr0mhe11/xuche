@@ -7,6 +7,7 @@ pub const ENV_SOCKET_DIR: &str = "XUCHE_SOCKET_DIR";
 pub const INPUT_SOCKET_NAME: &str = "input.sock";
 pub const EVENTS_SOCKET_NAME: &str = "events.sock";
 pub const PID_FILE_NAME: &str = "daemon.pid";
+pub const TRAY_PID_FILE_NAME: &str = "output-tray.pid";
 
 /// Resolves the socket directory:
 /// 1. `$XUCHE_SOCKET_DIR` if set and non-empty (useful for tests/overrides)
@@ -55,4 +56,8 @@ pub fn pid_file_path(dir: &Path) -> PathBuf {
 
 pub fn frontend_pid_file_path(dir: &Path, frontend: &str) -> PathBuf {
     dir.join(format!("frontend-{frontend}.pid"))
+}
+
+pub fn tray_pid_file_path(dir: &Path) -> PathBuf {
+    dir.join(TRAY_PID_FILE_NAME)
 }

@@ -86,16 +86,20 @@ initial_mode = "hangul"
     assert_eq!(st0.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&st0.stdout).contains("status: stopped"));
 
-    // 2. Start daemon + verify idempotent second start.
-    let start1 = env.run(&["start"]);
+    // 2. Start daemon (--no-tray keeps test isolated from host desktop tray) + idempotent second start.
+    let start1 = env.run(&["start", "--no-tray"]);
     assert!(
         start1.status.success(),
         "start failed: {}",
         String::from_utf8_lossy(&start1.stderr)
     );
     assert!(String::from_utf8_lossy(&start1.stdout).contains("started xuche-daemon"));
+    assert!(
+        !env.socket_dir().join("output-tray.pid").exists(),
+        "--no-tray must not spawn xuche-tray"
+    );
 
-    let start2 = env.run(&["start"]);
+    let start2 = env.run(&["start", "--no-tray"]);
     assert!(start2.status.success());
     assert!(String::from_utf8_lossy(&start2.stdout).contains("already running"));
 
@@ -180,4 +184,44 @@ initial_mode = "hangul"
 
     let st3 = env.run(&["status"]);
     assert_eq!(st3.status.code(), Some(3));
+}
+
+#[test]
+fn cli_start_is_fail_soft_when_tray_has_no_dbus() {
+    let env = TempCliEnv::new("tray-fail-soft");
+    env.write_config(
+        r#"
+layout = "dubeolsik"
+initial_mode = "latin"
+"#,
+    );
+
+    // Point D-Bus session address at an unreachable socket so xuche-tray cannot
+    // connect to the host tray (simulating headless/TTY/CI) and verify `xuche start`
+    // still succeeds fail-soft.
+    let start = Command::new(&env.cli_bin)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/xuche-test-dbus",
+        )
+        .arg("--socket-dir")
+        .arg(env.socket_dir())
+        .arg("--config")
+        .arg(env.config_path())
+        .arg("start")
+        .output()
+        .expect("execute xuche start");
+
+    assert!(
+        start.status.success(),
+        "start must stay fail-soft without D-Bus: stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    assert!(String::from_utf8_lossy(&start.stdout).contains("started xuche-daemon"));
+    assert!(String::from_utf8_lossy(&start.stderr).contains("skipping xuche-tray"));
+    assert!(!env.socket_dir().join("output-tray.pid").exists());
+
+    let st = env.run(&["status"]);
+    assert!(st.status.success());
+    assert!(!String::from_utf8_lossy(&st.stdout).contains("tray: running"));
 }

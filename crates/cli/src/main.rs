@@ -14,8 +14,9 @@ use protocol::{DaemonStatus, InputMode, OutputEvent};
 
 use crate::check::run_check;
 use crate::process::{
-    activate_ibus_engine, find_settings_binary, running_frontends, start_daemon, start_frontend,
-    stop_all, FrontendKind, FrontendStartOutcome, StartOutcome,
+    activate_ibus_engine, find_settings_binary, running_frontends, running_tray, start_daemon,
+    start_frontend, start_tray, stop_all, FrontendKind, FrontendStartOutcome, StartOutcome,
+    TrayStartOutcome,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,12 +32,14 @@ enum CommandKind {
         log_path: Option<PathBuf>,
         activate_ibus: bool,
         frontends: Vec<FrontendKind>,
+        tray: Option<bool>,
     },
     Stop,
     Restart {
         log_path: Option<PathBuf>,
         activate_ibus: bool,
         frontends: Vec<FrontendKind>,
+        tray: Option<bool>,
     },
     Status {
         json: bool,
@@ -66,6 +69,7 @@ where
     let mut log_path: Option<PathBuf> = None;
     let mut activate_ibus = false;
     let mut frontends: Vec<FrontendKind> = Vec::new();
+    let mut tray: Option<bool> = None;
     let mut json = false;
 
     let mut args = iter.into_iter();
@@ -91,6 +95,8 @@ where
                 log_path = Some(PathBuf::from(val));
             }
             "--activate-ibus" => activate_ibus = true,
+            "--tray" => tray = Some(true),
+            "--no-tray" => tray = Some(false),
             "--frontend" => {
                 let val = args
                     .next()
@@ -136,12 +142,14 @@ where
             log_path,
             activate_ibus,
             frontends,
+            tray,
         },
         Some("stop") => CommandKind::Stop,
         Some("restart") => CommandKind::Restart {
             log_path,
             activate_ibus,
             frontends,
+            tray,
         },
         Some("status") => CommandKind::Status { json },
         Some("reload") => CommandKind::Reload,
@@ -185,6 +193,8 @@ Start/Restart options:
   --log <FILE>             Append daemon/frontend stdout+stderr to <FILE>
   --activate-ibus          Switch GNOME/IBus engine to `xuche` after start
   --frontend <NAME[,...]>  Launch & track non-GNOME frontend(s): wayland, ibus, xim
+  --tray                   Force launching xuche-tray (default on `start`)
+  --no-tray                Do not launch xuche-tray
 
 Status options:
   --json                   Print daemon status as JSON"
@@ -224,6 +234,9 @@ fn print_status(status: &DaemonStatus, socket_dir: &Path, json: bool) {
             .collect();
         println!("frontends: {}", formatted.join(", "));
     }
+    if let Some(pid) = running_tray(socket_dir) {
+        println!("tray: running (pid={pid})");
+    }
 }
 
 fn run_start(
@@ -233,9 +246,12 @@ fn run_start(
     log_path: Option<&Path>,
     activate_ibus: bool,
     frontends: &[FrontendKind],
+    tray: Option<bool>,
 ) -> ExitCode {
-    if foreground && (!frontends.is_empty() || activate_ibus) {
-        eprintln!("xuche: --foreground cannot be combined with --frontend or --activate-ibus");
+    if foreground && (!frontends.is_empty() || activate_ibus || tray == Some(true)) {
+        eprintln!(
+            "xuche: --foreground cannot be combined with --frontend, --activate-ibus, or --tray"
+        );
         return ExitCode::FAILURE;
     }
 
@@ -295,6 +311,20 @@ fn run_start(
         }
     }
 
+    if !foreground && tray.unwrap_or(true) {
+        match start_tray(socket_dir, log_path) {
+            TrayStartOutcome::AlreadyRunning(pid) => {
+                println!("xuche-tray is already running (pid={pid})");
+            }
+            TrayStartOutcome::Started(pid) => {
+                println!("started xuche-tray (pid={pid})");
+            }
+            TrayStartOutcome::Skipped(reason) => {
+                eprintln!("xuche: warning: skipping xuche-tray ({reason})");
+            }
+        }
+    }
+
     ExitCode::SUCCESS
 }
 
@@ -308,12 +338,15 @@ fn is_gnome_desktop() -> bool {
 fn run_stop(socket_dir: &Path) -> ExitCode {
     match stop_all(socket_dir) {
         Ok(report) => {
+            if let Some(pid) = report.stopped_tray {
+                println!("stopped xuche-tray (pid={pid})");
+            }
             for (kind, pid) in &report.stopped_frontends {
                 println!("stopped frontend '{}' (pid={pid})", kind.as_str());
             }
             if report.daemon_stopped {
                 println!("stopped xuche-daemon");
-            } else if report.stopped_frontends.is_empty() {
+            } else if report.stopped_frontends.is_empty() && report.stopped_tray.is_none() {
                 println!("xuche-daemon is not running");
             }
             ExitCode::SUCCESS
@@ -403,6 +436,7 @@ fn main() -> ExitCode {
             log_path,
             activate_ibus,
             frontends,
+            tray,
         } => run_start(
             socket_dir,
             config_path,
@@ -410,12 +444,14 @@ fn main() -> ExitCode {
             log_path.as_deref(),
             activate_ibus,
             &frontends,
+            tray,
         ),
         CommandKind::Stop => run_stop(socket_dir),
         CommandKind::Restart {
             log_path,
             activate_ibus,
             frontends,
+            tray,
         } => {
             let target_frontends = if frontends.is_empty() {
                 running_frontends(socket_dir)
@@ -425,6 +461,7 @@ fn main() -> ExitCode {
             } else {
                 frontends
             };
+            let target_tray = tray.unwrap_or_else(|| running_tray(socket_dir).is_some());
             if run_stop(socket_dir) != ExitCode::SUCCESS {
                 return ExitCode::FAILURE;
             }
@@ -435,6 +472,7 @@ fn main() -> ExitCode {
                 log_path.as_deref(),
                 activate_ibus,
                 &target_frontends,
+                Some(target_tray),
             )
         }
         CommandKind::Status { json } => match query_status(socket_dir) {
@@ -526,7 +564,68 @@ mod tests {
                 log_path: None,
                 activate_ibus: true,
                 frontends: vec![FrontendKind::Wayland, FrontendKind::Xim],
+                tray: None,
             }
+        );
+    }
+
+    #[test]
+    fn parses_tray_flags_on_start_and_restart() {
+        assert_eq!(
+            parse(&["start", "--no-tray"])
+                .expect("start --no-tray")
+                .command,
+            CommandKind::Start {
+                foreground: false,
+                log_path: None,
+                activate_ibus: false,
+                frontends: Vec::new(),
+                tray: Some(false),
+            }
+        );
+        assert_eq!(
+            parse(&["start", "--tray"]).expect("start --tray").command,
+            CommandKind::Start {
+                foreground: false,
+                log_path: None,
+                activate_ibus: false,
+                frontends: Vec::new(),
+                tray: Some(true),
+            }
+        );
+        assert_eq!(
+            parse(&["restart", "--no-tray"])
+                .expect("restart --no-tray")
+                .command,
+            CommandKind::Restart {
+                log_path: None,
+                activate_ibus: false,
+                frontends: Vec::new(),
+                tray: Some(false),
+            }
+        );
+        assert_eq!(
+            parse(&["restart", "--tray"])
+                .expect("restart --tray")
+                .command,
+            CommandKind::Restart {
+                log_path: None,
+                activate_ibus: false,
+                frontends: Vec::new(),
+                tray: Some(true),
+            }
+        );
+        assert_eq!(
+            run_start(
+                Path::new("/tmp/xuche-unused"),
+                None,
+                true,
+                None,
+                false,
+                &[],
+                Some(true),
+            ),
+            ExitCode::FAILURE
         );
     }
 

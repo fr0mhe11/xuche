@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use client_sdk::{query_status, query_status_with_timeout, request_shutdown};
-use protocol::paths::{frontend_pid_file_path, input_socket_path, pid_file_path, ENV_SOCKET_DIR};
+use protocol::paths::{
+    frontend_pid_file_path, input_socket_path, pid_file_path, tray_pid_file_path, ENV_SOCKET_DIR,
+};
 use protocol::DaemonStatus;
 
 const START_TIMEOUT: Duration = Duration::from_secs(2);
@@ -279,12 +281,89 @@ pub fn stop_frontends(socket_dir: &Path) -> Vec<(FrontendKind, u32)> {
     stopped
 }
 
+pub enum TrayStartOutcome {
+    AlreadyRunning(u32),
+    Started(u32),
+    Skipped(String),
+}
+
+/// Launches `xuche-tray` fail-soft: missing binary, spawn error, or early exit
+/// (for example in headless/TTY/CI sessions without D-Bus) returns `Skipped`
+/// rather than failing `xuche start`.
+pub fn start_tray(socket_dir: &Path, log_path: Option<&Path>) -> TrayStartOutcome {
+    let pid_path = tray_pid_file_path(socket_dir);
+    if let Some(pid) = read_pid_file(&pid_path) {
+        if is_pid_alive(pid) {
+            return TrayStartOutcome::AlreadyRunning(pid);
+        }
+        let _ = fs::remove_file(&pid_path);
+    }
+
+    let bin = find_binary("xuche-tray");
+    let (stdout, stderr) = match open_log_stdio(log_path) {
+        Ok(handles) => handles,
+        Err(err) => return TrayStartOutcome::Skipped(err),
+    };
+
+    let mut child = match Command::new(&bin)
+        .arg("--socket-dir")
+        .arg(socket_dir)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            return TrayStartOutcome::Skipped(format!("failed to spawn {}: {err}", bin.display()));
+        }
+    };
+    let pid = child.id();
+
+    thread::sleep(Duration::from_millis(50));
+    if let Ok(Some(exit)) = child.try_wait() {
+        return TrayStartOutcome::Skipped(format!(
+            "xuche-tray exited immediately with status {exit} (no D-Bus session or tray host?)"
+        ));
+    }
+
+    let _ = fs::create_dir_all(socket_dir);
+    let _ = fs::write(&pid_path, format!("{pid}\n"));
+    TrayStartOutcome::Started(pid)
+}
+
+/// Returns the PID of the currently alive `xuche-tray` launched by `xuche start`.
+pub fn running_tray(socket_dir: &Path) -> Option<u32> {
+    let pid_path = tray_pid_file_path(socket_dir);
+    let pid = read_pid_file(&pid_path)?;
+    if is_pid_alive(pid) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+pub fn stop_tray(socket_dir: &Path) -> Option<u32> {
+    let pid_path = tray_pid_file_path(socket_dir);
+    let pid = read_pid_file(&pid_path)?;
+    let stopped = if is_pid_alive(pid) {
+        terminate_pid(pid);
+        Some(pid)
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&pid_path);
+    stopped
+}
+
 pub struct StopReport {
     pub daemon_stopped: bool,
     pub stopped_frontends: Vec<(FrontendKind, u32)>,
+    pub stopped_tray: Option<u32>,
 }
 
 pub fn stop_all(socket_dir: &Path) -> Result<StopReport, String> {
+    let stopped_tray = stop_tray(socket_dir);
     let stopped_frontends = stop_frontends(socket_dir);
     let sock_path = input_socket_path(socket_dir);
     let pid_path = pid_file_path(socket_dir);
@@ -320,6 +399,7 @@ pub fn stop_all(socket_dir: &Path) -> Result<StopReport, String> {
     Ok(StopReport {
         daemon_stopped,
         stopped_frontends,
+        stopped_tray,
     })
 }
 

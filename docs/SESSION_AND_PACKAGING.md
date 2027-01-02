@@ -35,7 +35,7 @@ This document defines the canonical environment-variable routing policy, init-sy
    - Process lifecycle and supervision rely exclusively on portable POSIX primitives: Unix Domain Sockets (`$XDG_RUNTIME_DIR/xuche/`), PID files, `/proc/<pid>/stat`, and standard signals (`SIGINT`, `SIGTERM`).
 2. **Works Under Any Init or Session Manager:**
    - **systemd** (optional user units), **OpenRC**, **runit**, **s6**, **dinit**, **GNU Shepherd (Guix)**, **XDG Autostart** (`~/.config/autostart/`), **KDE Virtual Keyboard** (`xuche-kde.desktop`), **compositor `exec-once`** (Hyprland / Sway / Niri / River), or bare **`~/.xinitrc`**.
-   - Single-command portable startup: `xuche start [--frontends wayland,xim,ibus]` and clean shutdown: `xuche stop`.
+   - Single-command portable startup: `xuche start [--frontend wayland,xim,ibus] [--no-tray]` (auto-launches `xuche-tray` fail-soft unless `--no-tray` is passed) and clean shutdown: `xuche stop`.
 3. **Packaging Boundary for Service Files:**
    - Distro packages (Flake, PPA, OBS) may ship **optional, disabled-by-default** templates (e.g., XDG autostart `.desktop` or example service files), but core binaries and CLI commands (`xuche start`/`stop`/`restart`/`status`/`reload`/`check`) MUST remain 100% functional without any init daemon integration.
    - Packaging MUST NEVER hard-require `systemd` as a runtime dependency.
@@ -60,6 +60,7 @@ Distributions differ in multi-arch library directories (`LIBDIR`):
 | Standalone IBus Frontend | `xuche-ibus` | `${PREFIX}/bin/xuche-ibus` | Flatpak Portal + non-GNOME IBus |
 | GNOME IBus Engine | `xuche-ibus-engine` | `${PREFIX}/bin/xuche-ibus-engine` | Invoked by `ibus-daemon` via `xuche.xml` |
 | Output CLI | `xuche-output-cli` | `${PREFIX}/bin/xuche-output-cli` | Event stream watcher |
+| System Tray Indicator | `xuche-tray` | `${PREFIX}/bin/xuche-tray` | SNI + DBusMenu (KDE, Waybar, X11, GNOME AppIndicator) |
 | Settings GUI | `xuche-settings` + `xuche_settings/` | `${PREFIX}/bin/xuche-settings` + `${PREFIX}/share/xuche/xuche_settings/` *(or Python `site-packages`)* | GTK4 + Libadwaita (`org.xuche.Settings`) |
 | C-ABI Shared Library (Runtime) | `libxuche_client.so.0` | `${LIBDIR}/libxuche_client.so.0` | Build with `XUCHE_SONAME=libxuche_client.so.0` (Linux `DT_SONAME`, required by `lintian`/`rpmlint`) |
 | C-ABI Dev Symlink & Header | `libxuche_client.so` + `xuche_client.h` | `${LIBDIR}/libxuche_client.so` → `libxuche_client.so.0`<br>`${PREFIX}/include/xuche_client.h` | `-dev` / `-devel` subpackage (unversioned `.so` symlink + C header) |
